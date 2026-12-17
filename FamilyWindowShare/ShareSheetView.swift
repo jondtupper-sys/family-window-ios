@@ -10,12 +10,24 @@ struct ShareSheetView: View {
     let onDone: () -> Void
     let onCancel: () -> Void
     let onOpenHostApp: () -> Void
+    /// QA-only: used solely by the ShareSheetPreview target (see its README section) to drive a
+    /// full send automatically, since that target exists specifically to exercise this screen
+    /// without the real Photos-app share-sheet interaction a Share Extension normally needs.
+    /// `nil` in the real extension — zero behaviour change there.
+    var debugAutoSendAfter: TimeInterval? = nil
 
-    init(attachments: [PendingAttachment], onDone: @escaping () -> Void, onCancel: @escaping () -> Void, onOpenHostApp: @escaping () -> Void) {
+    init(
+        attachments: [PendingAttachment],
+        onDone: @escaping () -> Void,
+        onCancel: @escaping () -> Void,
+        onOpenHostApp: @escaping () -> Void,
+        debugAutoSendAfter: TimeInterval? = nil
+    ) {
         _model = StateObject(wrappedValue: ShareSheetViewModel(attachments: attachments))
         self.onDone = onDone
         self.onCancel = onCancel
         self.onOpenHostApp = onOpenHostApp
+        self.debugAutoSendAfter = debugAutoSendAfter
     }
 
     var body: some View {
@@ -23,7 +35,13 @@ struct ShareSheetView: View {
             GoldenHour.cream.ignoresSafeArea()
             content
         }
-        .task { await model.start() }
+        .task {
+            await model.start()
+            if let delay = debugAutoSendAfter, model.stage == .ready {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                await model.send()
+            }
+        }
         .onChange(of: model.stage) { _, newValue in
             if newValue == .sent {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { onDone() }

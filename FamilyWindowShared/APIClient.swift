@@ -89,6 +89,28 @@ enum APIClient {
         return data
     }
 
+    /// QA-only — used by the ShareSheetPreview target (never the real container app, which signs
+    /// in through its WKWebView, not a direct API call) to get a real session without any UI
+    /// interaction, so the preview can mint a real app token against a real local API.
+    static func login(username: String, password: String) async throws -> (cookie: String, csrfToken: String) {
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/auth/login"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["username": username, "password": password])
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try throwIfNotOK(response, data: data)
+        guard let http = response as? HTTPURLResponse,
+              let setCookie = http.value(forHTTPHeaderField: "Set-Cookie"),
+              let sessionPart = setCookie.split(separator: ";").first
+        else {
+            throw APIError.invalidResponse
+        }
+        struct LoginResponse: Decodable { var csrfToken: String }
+        let csrfToken = try JSONDecoder().decode(LoginResponse.self, from: data).csrfToken
+        return (String(sessionPart), csrfToken)
+    }
+
     /// `POST /me/app-tokens` needs a real signed-in session (cookie + CSRF), unlike the two
     /// routes above — minted by the container app right after the user signs in in its
     /// WKWebView, never by the extension.

@@ -128,3 +128,30 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: false
+
+  # QA-only: exercises ShareSheetView/ShareSheetViewModel/PendingAttachment (plain source
+  # sharing with FamilyWindowShare, not a copy) against a real API without the real Photos-app
+  # share-sheet interaction a Share Extension needs — see README's "ShareSheetPreview" section
+  # for why this exists and how to run it. Its own target/scheme, never embedded in or archived
+  # with FamilyWindow; safe to delete before any real App Store submission.
+  ShareSheetPreview:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ShareSheetPreview
+      - path: FamilyWindowShare
+        excludes:
+          - "Info.plist"
+      - path: FamilyWindowShared
+    info:
+      path: ShareSheetPreview/Info.plist
+      properties:
+        CFBundleDisplayName: Share Sheet Preview
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.sharepreview
+        TARGETED_DEVICE_FAMILY: "1,2"
