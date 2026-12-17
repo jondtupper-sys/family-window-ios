@@ -1,0 +1,130 @@
+# Family Window (iOS/iPadOS) — a thin WKWebView container of
+# https://family.tuppernet.co.uk plus a Share Extension so a photo/video from
+# the Photos app's own share sheet can go straight to the frame (brief:
+# "natively share a picture from my iPhone library"). Mirrors the signing
+# conventions in ../lcars-ios/project.yml (same paid team).
+name: FamilyWindow
+options:
+  bundleIdPrefix: uk.co.tuppernet
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 6R76F5N4M8
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  FamilyWindow:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FamilyWindow
+      - path: FamilyWindowShared
+    info:
+      path: FamilyWindow/Info.plist
+      properties:
+        CFBundleDisplayName: Family Window
+        ITSAppUsesNonExemptEncryption: false
+        # Not a real Info.plist key Xcode populates on its own — this is the standard trick for
+        # reading the team ID prefix at runtime (KeychainStore.swift), since kSecAttrAccessGroup
+        # needs the fully-qualified "<TeamID>uk.co.tuppernet.familywindow" string, and that
+        # prefix is only otherwise known to the build system, not to Swift source. Xcode
+        # substitutes the real value in at build time, same mechanism as DEVELOPMENT_TEAM itself.
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
+        UILaunchScreen:
+          UIColorName: AccentColor
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Only ever used against https://family.tuppernet.co.uk in a real build; local-networking
+        # is needed so a debug/simulator build can point AppConfig at http://127.0.0.1:8580 (the
+        # Split Worker's own API sim) without an ATS block.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        # The Share Extension's "Open Family Window and sign in first" button opens this.
+        CFBundleURLTypes:
+          - CFBundleURLSchemes:
+              - familywindow
+            CFBundleURLName: uk.co.tuppernet.familywindow
+    entitlements:
+      path: FamilyWindow/FamilyWindow.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.uk.co.tuppernet.familywindow
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)uk.co.tuppernet.familywindow
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: true
+        com.apple.Keychain:
+          enabled: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - target: FamilyWindowShare
+        embed: true
+
+  FamilyWindowShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FamilyWindowShare
+      - path: FamilyWindowShared
+    info:
+      path: FamilyWindowShare/Info.plist
+      properties:
+        CFBundleDisplayName: Family Window
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            # Images and movies, up to 20 — brief: "NSExtensionActivationRule: images and
+            # movies, up to 20". NSExtensionActivationSupportsMaxItems caps the activation
+            # rule itself (the share sheet offers this extension at all only when <= 20
+            # items are selected); the per-type counts duplicate that same ceiling so e.g.
+            # 15 photos + 10 videos (25 total) still correctly does not activate this
+            # extension, matching how Apple's own predicate-based rule would read "up to 20
+            # of either kind", not "up to 20 of each".
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsImageWithMaxCount: 20
+              NSExtensionActivationSupportsMovieWithMaxCount: 20
+              NSExtensionActivationSupportsMaxItems: 20
+    entitlements:
+      path: FamilyWindowShare/FamilyWindowShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.uk.co.tuppernet.familywindow
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)uk.co.tuppernet.familywindow
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.iOS:
+          enabled: true
+        com.apple.Keychain:
+          enabled: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: false
