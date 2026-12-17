@@ -23,7 +23,24 @@ approach).
   `KeychainStore.swift` (the shared-Keychain-access-group token store),
   `AppConfig.swift` (base URL, overridable for local testing), `Person.swift`,
   `EventDate.swift`, `GoldenHourPalette.swift`.
-- `project.yml` — XcodeGen spec for both targets. `scripts/mac-build.sh`
+- `ShareSheetPreview/` — **QA-only**, not part of the shipped app. A third
+  target that hosts the real `ShareSheetView`/`ShareSheetViewModel`/
+  `PendingAttachment` sources (plain source sharing with `FamilyWindowShare`,
+  not a copy) in a standalone app that signs in directly over the API
+  instead of through a WKWebView. Exists because the real Share Extension
+  can only be reached by tapping through the Photos app's own share sheet —
+  real touch input, which is out of bounds for this worker to simulate on
+  Jon's Mac. Controlled by env vars:
+  ```
+  SIMCTL_CHILD_FW_API_BASE_URL=http://127.0.0.1:8580 \
+  SIMCTL_CHILD_FW_PREVIEW_USERNAME=kathryn \
+  SIMCTL_CHILD_FW_PREVIEW_PASSWORD=kathryn-frame-2026 \
+  SIMCTL_CHILD_FW_PREVIEW_AUTOSEND=1 \
+    xcrun simctl launch <device> uk.co.tuppernet.familywindow.sharepreview
+  ```
+  Safe to delete entirely before a real App Store submission — nothing else
+  depends on it, and it's never embedded in or archived with `FamilyWindow`.
+- `project.yml` — XcodeGen spec for all three targets. `scripts/mac-build.sh`
   syncs this repo to the Mac over SSH, regenerates the `.xcodeproj` and runs
   `xcodebuild` headlessly — never opens Xcode, never touches the GUI.
 
