@@ -449,7 +449,7 @@ private struct AddNewPersonCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
-            Text("How are they related to Dad?").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
+            Text("How are they related to Mum and Dad?").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 ForEach(commonRelationships, id: \.self) { rel in
                     RelationshipButton(
@@ -467,7 +467,7 @@ private struct AddNewPersonCard: View {
 
             if model.showCustomRelationshipField {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Their relationship to Dad").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
+                    Text("Their relationship to Mum and Dad").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
                     TextField("e.g. neighbour", text: $model.newPersonCustomRelationship)
                         .padding(12)
                         .background(GoldenHour.bg)
