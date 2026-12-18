@@ -1,18 +1,28 @@
 import CoreLocation
 import Foundation
 import ImageIO
+import OSLog
 import UniformTypeIdentifiers
 
 /// One photo/video handed to the Share Extension by the Photos app, copied into the
 /// extension's own temporary directory (the URL `loadFileRepresentation` hands back is only
-/// valid inside its own completion handler) along with whatever EXIF date/GPS it carries —
-/// "Read EXIF date/GPS on-device and send them the same way the web app does" (brief), mirroring
-/// apps/web/src/screens/wizard/readPhotoExif.ts: day-precision only, straight from
+/// valid inside its own completion handler — Apple's own documentation for it: "the file URL
+/// ... is only valid for the duration of the completion handler"). A first version of this code
+/// copied the file *after* `await`-ing a continuation that merely forwarded the URL out of that
+/// handler, which only "worked" by the accident of timing — on a real device, under the Share
+/// Extension's tighter scheduling/memory pressure, the source could already be gone by the time
+/// the copy ran, silently failing the whole attachment (confirmed as a live bug: real-device
+/// Send never reached the server at all). Fixed by copying synchronously, inside the completion
+/// handler itself, before it's allowed to return — along with whatever EXIF date/GPS it
+/// carries — "Read EXIF date/GPS on-device and send them the same way the web app does" (brief),
+/// mirroring apps/web/src/screens/wizard/readPhotoExif.ts: day-precision only, straight from
 /// `DateTimeOriginal`, never invented when absent; the GPS coordinate is only ever turned into a
 /// *suggested* place name (reverse-geocoded, shown for the family member to confirm or clear in
 /// the sheet) — never sent silently, matching ContentMeta's own "never set without the family
 /// member's confirmation" rule for `place`.
 struct PendingAttachment: Identifiable {
+    static let log = Logger(subsystem: "uk.co.tuppernet.familywindow.share", category: "attachments")
+
     let id = UUID()
     var fileURL: URL
     var filename: String
@@ -33,20 +43,11 @@ struct PendingAttachment: Identifiable {
             typeId = movieType
             isVideo = true
         } else {
+            log.error("no image/movie type identifier on this NSItemProvider: \(provider.registeredTypeIdentifiers, privacy: .public)")
             return nil
         }
 
-        guard let sourceURL = await loadFileURL(from: provider, typeId: typeId) else { return nil }
-
-        let destURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(sourceURL.pathExtension.isEmpty ? (isVideo ? "mov" : "jpg") : sourceURL.pathExtension)
-        do {
-            if FileManager.default.fileExists(atPath: destURL.path) {
-                try FileManager.default.removeItem(at: destURL)
-            }
-            try FileManager.default.copyItem(at: sourceURL, to: destURL)
-        } catch {
+        guard let destURL = await copyToOwnSandbox(from: provider, typeId: typeId, isVideo: isVideo) else {
             return nil
         }
 
@@ -72,10 +73,31 @@ struct PendingAttachment: Identifiable {
         )
     }
 
-    private static func loadFileURL(from provider: NSItemProvider, typeId: String) async -> URL? {
+    /// The copy into our own temporary directory happens *inside* `loadFileRepresentation`'s
+    /// completion handler — never after resuming a continuation with the bare URL — so it
+    /// always runs while the source is still guaranteed to exist. Returns the destination URL on
+    /// success, or nil (logged) on any failure, never a half-copied file.
+    private static func copyToOwnSandbox(from provider: NSItemProvider, typeId: String, isVideo: Bool) async -> URL? {
         await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
-            provider.loadFileRepresentation(forTypeIdentifier: typeId) { url, _ in
-                continuation.resume(returning: url)
+            provider.loadFileRepresentation(forTypeIdentifier: typeId) { sourceURL, error in
+                guard let sourceURL else {
+                    log.error("loadFileRepresentation gave no URL: \(String(describing: error), privacy: .public)")
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let destURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(sourceURL.pathExtension.isEmpty ? (isVideo ? "mov" : "jpg") : sourceURL.pathExtension)
+                do {
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                    continuation.resume(returning: destURL)
+                } catch {
+                    log.error("copyItem failed inside the completion handler: \(error.localizedDescription, privacy: .public)")
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }

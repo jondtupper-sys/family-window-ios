@@ -14,13 +14,20 @@ final class ShareViewController: UIViewController {
 
     private func loadAttachments() async {
         let extensionItems = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
+        let providers = extensionItems.flatMap { $0.attachments ?? [] }
         var attachments: [PendingAttachment] = []
-        for item in extensionItems {
-            for provider in item.attachments ?? [] {
-                if let attachment = await PendingAttachment.load(from: provider) {
-                    attachments.append(attachment)
-                }
+        for provider in providers {
+            if let attachment = await PendingAttachment.load(from: provider) {
+                attachments.append(attachment)
             }
+        }
+        if providers.isEmpty {
+            ShareDiagnostics.log.error("extensionContext had no NSItemProvider attachments at all")
+        } else if attachments.isEmpty {
+            // Every provider failed to load (see PendingAttachment's own os_log for exactly
+            // why) — Send would otherwise just sit disabled with zero explanation, which reads
+            // identically to "nothing happens" from the person using it.
+            ShareDiagnostics.log.error("all \(providers.count) attachment(s) failed to load — see earlier PendingAttachment errors")
         }
         presentShareSheet(with: attachments)
     }

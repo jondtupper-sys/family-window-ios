@@ -19,10 +19,21 @@ final class SignInBridge: ObservableObject {
 
     func cookieStoreDidChange(_ cookieStore: WKHTTPCookieStore) {
         guard !attempted, KeychainStore.load() == nil else { return }
+        // Set synchronously, before the async getAllCookies call below — not inside its
+        // completion closure. cookiesDidChange can fire more than once in quick succession
+        // (e.g. the session cookie and another cookie landing moments apart during login); since
+        // this method runs on MainActor, two calls can never execute concurrently, but with the
+        // flag set only inside the (async) completion, a second call arriving before the first
+        // one's completion closure had run would still see `attempted == false` and mint a
+        // second token. Confirmed live: production showed two /me/app-tokens mints in the same
+        // second for one device.
+        attempted = true
         cookieStore.getAllCookies { [weak self] cookies in
             guard let self else { return }
-            guard let sessionCookie = cookies.first(where: { $0.name == self.sessionCookieName }) else { return }
-            self.attempted = true
+            guard let sessionCookie = cookies.first(where: { $0.name == self.sessionCookieName }) else {
+                self.attempted = false // no session cookie yet after all — allow a retry on the next change
+                return
+            }
             Task { await self.mintToken(cookieHeader: "\(sessionCookie.name)=\(sessionCookie.value)") }
         }
     }

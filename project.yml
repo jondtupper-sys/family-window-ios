@@ -38,13 +38,19 @@ targets:
         # substitutes the real value in at build time, same mechanism as DEVELOPMENT_TEAM itself.
         AppIdentifierPrefix: $(AppIdentifierPrefix)
         # Terracotta (#b85a24, matching the app icon) + a centred white photo-frame glyph —
-        # Jon's ask, "a short launch screen". UIKit's own launch-screen mechanism can only show a
-        # static colour/image (no code runs yet), so this is background colour only; the glyph +
-        # "Family Window" title + the fade-out are the SwiftUI SplashOverlayView that takes over
-        # within a frame or two (RootView.swift) — same background colour on both layers, so the
-        # handoff has no visible seam.
+        # Jon's ask, "a short launch screen", and "make the UILaunchScreen match exactly" once a
+        # too-fast real-device load made the gap between this static screen and the SwiftUI
+        # overlay (RootView.swift/SplashOverlayView.swift) visible. LaunchGlyph.imageset is a
+        # pixel-identical render of SplashOverlayView's own `Image(systemName: "photo")` at the
+        # same size/weight — produced headlessly via SwiftUI's ImageRenderer (`swift
+        # <script>.swift` on the Mac, not added to the Xcode project — a one-off asset
+        # regeneration, same technique ../lcars-ios documents for its own LaunchMark), so there's
+        # no flash/jump between this screen and the overlay that follows it. UIKit centres
+        # UIImageName automatically — no extra layout needed. The overlay still carries the
+        # "Family Window" title (not duplicated here) and the fade-out.
         UILaunchScreen:
           UIColorName: LaunchBackground
+          UIImageName: LaunchGlyph
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:

@@ -342,6 +342,95 @@ was itself the real bug, independent of root cause:**
   connected, or Safari's Develop menu (`isInspectable`) for the actual
   browser console.
 
+## Splash timing fix (2026-12-18)
+
+First cut (above) faded almost immediately on a real device — fast enough
+that Jon never actually saw it. Fixed in `RootView.swift`:
+- A minimum **~1.2s** on screen every cold launch, enforced by tracking
+  `launchTime` and never dismissing before `minimumSplashDuration` has
+  elapsed, regardless of how fast `didFinish` fires. The 8s maximum is
+  unchanged.
+- **Never shown on warm resume** — `showSplash` only ever goes true ->
+  false, nothing re-arms it, and `launchTime`/`onAppear` are tied to this
+  View's identity (the single root view of a single-scene app), which
+  matches cold-launch only, not scenePhase changes. Verified live:
+  backgrounding (launching Safari) then relaunching Family Window showed
+  the sign-in page directly, no splash.
+- **Reduce Motion**: skips the fade animation (`.transition(.identity)`,
+  instant hide) but still waits for the same minimum display — "no fade,
+  but still the minimum display" per the brief. Reviewed in code, not
+  visually toggled in the Simulator (no documented headless `simctl` way
+  to toggle Reduce Motion was found).
+- `UILaunchScreen` now matches the SwiftUI overlay exactly:
+  `LaunchGlyph.imageset` is a pixel-identical render of the overlay's own
+  `Image(systemName: "photo")`, produced headlessly via SwiftUI's
+  `ImageRenderer` (`swift <script>.swift` on the Mac, not added to the
+  Xcode project — same technique `../lcars-ios` documents for its own
+  `LaunchMark`). Found and worked around a real Simulator/iOS launch-
+  screen caching quirk while verifying this: after changing the launch
+  image, a reinstalled app can still show a stale cached launch-screen
+  render until the Simulator itself is rebooted (`simctl shutdown` +
+  `simctl boot`) — the same thing `../lcars-ios`'s own README documents
+  for a real device ("Jon will likely need to delete and reinstall the
+  app, or restart the phone").
+
+## Share Extension: tiles unresponsive + Send never reaching the server (2026-12-18)
+
+Two real bugs, found from live production evidence (two `/me/app-tokens`
+mints in the same second; zero upload requests ever reaching the server
+despite the sheet opening and loading people) — not reproduced
+interactively (no sanctioned way to simulate a real tap), fixed by
+reasoning from the evidence plus two well-known, specific defect classes:
+
+- **Double mint** (`SignInBridge.swift`): `cookiesDidChange` can fire more
+  than once in quick succession (e.g. the session cookie and another
+  cookie landing moments apart during login). The guard flag (`attempted`)
+  was only set *inside* the async `getAllCookies` completion closure, so a
+  second call arriving before the first one's closure had run still saw
+  `attempted == false` and minted a second token. Fixed by setting the
+  flag synchronously, before the async call — `cookieStoreDidChange` runs
+  on `@MainActor`, so once it's set synchronously no second call can ever
+  see the stale value.
+- **Tiles not responding to taps** (`ShareSheetView.swift`): every
+  custom-styled `Button` whose label ends in `.background()` +
+  `.clipShape()` was missing an explicit `.contentShape()` — a well-known
+  SwiftUI gotcha where such a label can fail to register taps across its
+  full visual area on some SwiftUI/iOS combinations. The one other custom
+  button on the same screen with no background/clipShape at all ("+ Add
+  '<name>'") worked fine, which is the exact asymmetry Jon reported.
+  Added `.contentShape(Rectangle())` (plus `.buttonStyle(.plain)` on
+  `PersonTile` specifically) to every affected button, including **Send**
+  itself — the same missing modifier on the Send button is the most
+  likely reason taps on it never reached the server at all.
+- **A second, independent bug in the upload path** (`PendingAttachment.
+  swift`): `loadFileRepresentation`'s file URL is only valid *inside* its
+  own completion handler (Apple's own documented contract) — the original
+  code resumed a continuation with the bare URL and copied the file
+  *after* `await` returned, which only "worked" by the accident of
+  timing. Under the Share Extension's tighter real-device memory/
+  scheduling pressure, the source could plausibly already be gone by the
+  time the copy ran, silently failing the whole attachment. Fixed by
+  copying synchronously inside the completion handler itself.
+- **Diagnostics added throughout** (`ShareDiagnostics.swift`, new): every
+  failure path that used to fail silently (`send()` with no token or zero
+  attachments, `PendingAttachment.load` failures, zero attachments loaded
+  at all) now logs via `os_log` (readable the same way as the container
+  app's `WebDiagnostics` — see "Stuck brown screen" above, subsystem
+  `uk.co.tuppernet.familywindow.share`) and surfaces real text in the UI
+  instead of just sitting there.
+
+**Verified**: the PendingAttachment fix was confirmed by actually
+exercising `PendingAttachment.load(from:)` with a real file-backed
+`NSItemProvider` (`ShareSheetPreview`'s `FW_PREVIEW_REAL_ITEMPROVIDER=1`)
+— every earlier verification pass had only ever constructed
+`PendingAttachment` directly, bypassing this code entirely, which is
+itself worth knowing. A real photo was also added to the Simulator's
+library via `xcrun simctl addmedia` for this pass. The contentShape/
+double-mint fixes were verified by code reasoning (the exact mechanism of
+each bug and why the fix removes it), not by an interactive re-test — no
+sanctioned way exists to simulate a real tap on either the Simulator or a
+device.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

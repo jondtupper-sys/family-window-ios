@@ -12,7 +12,7 @@ final class ShareSheetViewModel: ObservableObject {
         case ready
         case sending(progress: Double, index: Int, total: Int)
         case sent
-        case failed
+        case failed(String)
     }
 
     @Published var stage: Stage = .checkingToken
@@ -119,7 +119,20 @@ final class ShareSheetViewModel: ObservableObject {
     /// them). A failure on any item stops the batch and surfaces the error rather than
     /// silently skipping it; nothing here retries automatically.
     func send() async {
-        guard let token else { return }
+        guard let token else {
+            // Shouldn't happen — `start()` always sets `token` before `stage` can reach `.ready`,
+            // which is the only stage Send is reachable from — but silently no-op-ing here would
+            // look exactly like "nothing happens when I tap Send" with zero diagnostics, the
+            // precise class of bug this whole pass was about removing. Fail loudly instead.
+            ShareDiagnostics.log.error("send() called with no token in the Keychain")
+            stage = .failed("Not signed in — please reopen Family Window and sign in again.")
+            return
+        }
+        guard !attachments.isEmpty else {
+            ShareDiagnostics.log.error("send() called with zero attachments")
+            stage = .failed("Nothing to send.")
+            return
+        }
         let total = attachments.count
         for (index, attachment) in attachments.enumerated() {
             stage = .sending(progress: 0, index: index, total: total)
@@ -146,7 +159,8 @@ final class ShareSheetViewModel: ObservableObject {
                     }
                 )
             } catch {
-                stage = .failed
+                ShareDiagnostics.log.error("upload failed for \(attachment.filename, privacy: .public): \(String(describing: error), privacy: .public)")
+                stage = .failed("Couldn't send — check your signal")
                 return
             }
         }

@@ -79,8 +79,8 @@ struct ShareSheetView: View {
             SendingView(progress: progress, index: index, total: total)
         case .sent:
             SentView()
-        case .failed:
-            FailedView(onRetry: { Task { await model.send() } }, onCancel: onCancel)
+        case let .failed(message):
+            FailedView(message: message, onRetry: { Task { await model.send() } }, onCancel: onCancel)
         }
     }
 }
@@ -132,6 +132,7 @@ private struct NotSignedInView: View {
                     .background(GoldenHour.accent)
                     .foregroundStyle(GoldenHour.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .contentShape(Rectangle())
             }
             .padding(.horizontal, 32)
             Button("Cancel", action: onCancel)
@@ -216,6 +217,7 @@ private struct ReadySheet: View {
                     .background(model.attachments.isEmpty ? GoldenHour.muted : GoldenHour.accent)
                     .foregroundStyle(GoldenHour.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .contentShape(Rectangle())
             }
             .disabled(model.attachments.isEmpty)
             .padding()
@@ -359,6 +361,14 @@ private struct PersonTile: View {
             .background(selected ? GoldenHour.accent : GoldenHour.surface2)
             .clipShape(RoundedRectangle(cornerRadius: 16))
         }
+        // Without an explicit .contentShape, a Button whose label ends in .background()+
+        // .clipShape() can fail to register taps across its full visual area on some SwiftUI/iOS
+        // combinations — a well-known gotcha, and the prime suspect for "tapping the tiles does
+        // nothing" (the one other custom button on this screen with no background/clipShape at
+        // all, "+ Add '<name>'", worked fine). .plain buttonStyle alongside it so the grid
+        // context can't apply any other implicit style either.
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
     }
 }
 
@@ -411,6 +421,7 @@ private struct AddNewPersonCard: View {
                     .background(model.newPersonName.trimmingCharacters(in: .whitespaces).isEmpty ? GoldenHour.muted : GoldenHour.accent)
                     .foregroundStyle(GoldenHour.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
                     .disabled(model.newPersonName.trimmingCharacters(in: .whitespaces).isEmpty)
                 Button("Cancel") { model.cancelAddingNewPerson() }
                     .font(.headline)
@@ -419,6 +430,7 @@ private struct AddNewPersonCard: View {
                     .background(GoldenHour.bg)
                     .foregroundStyle(GoldenHour.ink)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
             }
         }
         .padding(16)
@@ -441,6 +453,7 @@ private struct RelationshipButton: View {
                 .background(selected ? GoldenHour.accent : GoldenHour.bg)
                 .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.ink)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
         }
     }
 }
@@ -482,6 +495,7 @@ private struct SentView: View {
 }
 
 private struct FailedView: View {
+    let message: String
     let onRetry: () -> Void
     let onCancel: () -> Void
 
@@ -491,7 +505,7 @@ private struct FailedView: View {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 44))
                 .foregroundStyle(GoldenHour.accent)
-            Text("Couldn't send — check your signal")
+            Text(message)
                 .font(.title3.bold())
                 .foregroundStyle(GoldenHour.ink)
                 .multilineTextAlignment(.center)
@@ -503,6 +517,7 @@ private struct FailedView: View {
                 .background(GoldenHour.accent)
                 .foregroundStyle(GoldenHour.onAccent)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
                 .padding(.horizontal, 32)
             Button("Cancel", action: onCancel)
                 .foregroundStyle(GoldenHour.accentDark)
