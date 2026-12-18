@@ -1,0 +1,126 @@
+import LocalAuthentication
+import XCTest
+
+/// The pure half of "straight to Face ID" (FamilyWindowShared/DeviceSignInPolicy.swift). The real
+/// Face ID prompt and the biometry-gated Keychain read (DeviceSignIn.swift, DeviceSigninKeyStore.swift)
+/// can't run headlessly in the Simulator — no automation exists for a biometric match — so this
+/// covers every decision made around them instead, including the 14:50:06 "passkey attempt 70ms
+/// after sign-out" bug.
+final class DeviceSignInPolicyTests: XCTestCase {
+    // MARK: - Face ID outcomes
+
+    func testSuccessProceeds() {
+        XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(nil), .proceed)
+    }
+
+    func testCancelLeavesThemOnTheSignInPageWithNothingOnTop() {
+        for code in [LAError.Code.userCancel, .appCancel, .systemCancel, .userFallback] {
+            XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(code.rawValue), .cancelled, "\(code)")
+        }
+    }
+
+    func testFaceMismatchKeepsTheKeyAndDoesNotStackAPasskeySheet() {
+        XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(LAError.Code.authenticationFailed.rawValue), .failedKeepKey)
+    }
+
+    func testLockoutFallsBackButKeepsTheKey() {
+        XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(LAError.Code.biometryLockout.rawValue), .fallbackKeepKey)
+    }
+
+    func testFaceIDGoneDeletesTheKeyAndFallsBack() {
+        for code in [LAError.Code.biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet] {
+            XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(code.rawValue), .fallbackDeleteKey, "\(code)")
+        }
+    }
+
+    // MARK: - Server response
+
+    func testDeviceKeyInvalidIsRecognisedOnlyAsA401WithThatCode() {
+        let invalid = Data(#"{"error":{"code":"device_key_invalid","message":"x"}}"#.utf8)
+        XCTAssertTrue(DeviceSignInServerResponse.isDeviceKeyInvalid(status: 401, body: invalid))
+        XCTAssertFalse(DeviceSignInServerResponse.isDeviceKeyInvalid(status: 429, body: invalid))
+        XCTAssertFalse(DeviceSignInServerResponse.isDeviceKeyInvalid(status: 401, body: Data(#"{"error":{"code":"unauthorized"}}"#.utf8)))
+        XCTAssertFalse(DeviceSignInServerResponse.isDeviceKeyInvalid(status: 401, body: Data("not json".utf8)))
+    }
+
+    // MARK: - When the automatic attempt may run
+
+    func testColdLaunchSignedOutRunsOnce() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: false)
+        XCTAssertTrue(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+        // A pull-to-refresh on the sign-in page re-mounts it — no second attempt.
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+    }
+
+    func testColdLaunchWithAStaleCookieStillRuns() {
+        // Server-side expired session: the cookie is still in the jar, /me says 401.
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        XCTAssertTrue(gate.takePageRequestedAttempt(sessionCookiePresent: true))
+    }
+
+    /// The 14:50:06 bug: launched signed in, so the gate was never spent; Sign out then mounted
+    /// the sign-in page, whose auto message fired a passkey attempt 70ms after /auth/logout.
+    func testNoAttemptAfterSignOutDetectedFromTheCookieDisappearing() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true) // launched signed in
+        XCTAssertTrue(gate.observeSessionCookie(present: false), "present -> absent is a sign-out")
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+    }
+
+    func testNoAttemptEvenIfThePageMessageArrivesBeforeTheCookieObserver() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        // The cookie observer hasn't reported yet; the page's message reads the jar fresh.
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+    }
+
+    func testNoAttemptAfterAnExplicitSignOutMessage() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        gate.userSignedOut()
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: true))
+    }
+
+    func testReturnToForegroundGivesOneFreshChanceEvenAfterASignOut() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        gate.userSignedOut()
+        gate.observeSessionCookie(present: false)
+        gate.enteredForeground()
+        XCTAssertTrue(gate.takeForegroundAttempt())
+        XCTAssertFalse(gate.takeForegroundAttempt())
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+    }
+
+    /// Back from the background while still signed in (the foreground check finds /me 200), then
+    /// Sign out on a web build without `signedOutByUser`: must still not fire an attempt.
+    func testForegroundWhileSignedInThenSignOutStillNoAttempt() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        gate.enteredForeground()
+        XCTAssertTrue(gate.takeForegroundAttempt()) // app checks /me: signed in, does nothing
+        XCTAssertTrue(gate.observeSessionCookie(present: false))
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+    }
+
+    // MARK: - When to mint
+
+    func testMintsOnceForANewSessionButNeverForTheLaunchSession() {
+        var tracker = DeviceKeyMintTracker()
+        XCTAssertFalse(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: false), "not before the launch snapshot")
+        tracker.snapshotAtLaunch(sessionValue: "old")
+        XCTAssertFalse(tracker.shouldMint(sessionValue: "old", keyAlreadyStored: false))
+        XCTAssertTrue(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: false))
+        XCTAssertFalse(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: false), "once per session")
+        tracker.allowRetry(sessionValue: "new")
+        XCTAssertTrue(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: false), "after a transient failure")
+    }
+
+    func testNeverMintsWhenAKeyIsAlreadyStored() {
+        var tracker = DeviceKeyMintTracker()
+        tracker.snapshotAtLaunch(sessionValue: nil)
+        XCTAssertFalse(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: true))
+    }
+}

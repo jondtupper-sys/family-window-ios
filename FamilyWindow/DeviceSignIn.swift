@@ -1,0 +1,335 @@
+import Foundation
+import LocalAuthentication
+import OSLog
+import UIKit
+
+/// "Straight to Face ID" (Jon, 2026-12-18): opening the app signed out should show only the Face ID
+/// animation and sign him in. The native passkey path (NativePasskeyAuth) always gets iOS's own
+/// "Use Passkey" sheet first, needing a tap, and no app can skip it. A Keychain item protected with
+/// `.biometryCurrentSet` can be read with nothing but Face ID — so after a normal sign-in in the
+/// app, this mints a **device sign-in key** (`POST /api/v1/me/device-signin-keys`, server-side
+/// threat model in ../family-window/docs/security.md "Device sign-in keys"), keeps it behind Face ID
+/// (DeviceSigninKeyStore), and on a later signed-out launch or return to the foreground trades it at
+/// `POST /api/v1/auth/device-signin` for an ordinary session cookie. The passkey (and
+/// password + TOTP) stay as the way to set it up and as the fallback.
+///
+/// One instance for the process (`shared`): the key, the auto-attempt gate and the mint tracker
+/// all outlive any single WKWebView (WebContainerView.Coordinator swaps those during recovery).
+/// Every step leaves a LaunchPhaseLog mark — that's what reaches the server's diagnostics endpoint
+/// from Jon's real phone. The secret is never logged anywhere.
+@MainActor
+final class DeviceSignIn {
+    static let shared = DeviceSignIn()
+    /// Posted whenever `keyId` changes, so the web view's `window.FamilyWindowNative.deviceSignInKeyId`
+    /// can be kept current (WebContainerView.Coordinator.refreshDeviceSignInBridge).
+    nonisolated static let keyIdChanged = Notification.Name("fw.deviceSignInKeyIdChanged")
+
+    private static let log = Logger(subsystem: "uk.co.tuppernet.familywindow", category: "device-signin")
+    static let faceIDReason = "Sign in to Family Window"
+
+    enum Outcome {
+        case signedIn(cookieHeader: String)
+        /// No key on this phone — the caller runs the existing automatic passkey attempt.
+        case noKey
+        /// The key couldn't be used (Face ID gone/locked out, or the server says it's no longer
+        /// valid) — the caller falls back to the automatic passkey attempt.
+        case fallbackToPasskey
+        /// The person cancelled, or the face didn't match: stay on the sign-in page, nothing else on top.
+        case cancelled(detail: String)
+        /// A network/server problem; the key is kept for next time.
+        case failed(detail: String)
+    }
+
+    /// The stored key's id (never the secret), or nil. Loaded off the main thread by `prepare`.
+    private(set) var keyId: String? {
+        didSet { if keyId != oldValue { NotificationCenter.default.post(name: Self.keyIdChanged, object: nil) } }
+    }
+    private var prepared: Task<Void, Never>?
+    /// A key left behind by a previous install (Keychain items survive deleting the app). Deleted
+    /// locally at once; revoked server-side after the next sign-in, when there's a session to do it with.
+    private var orphanedKeyId: String?
+    private var gate = AutoSignInGate()
+    private var mintTracker = DeviceKeyMintTracker()
+
+    /// Called once from FamilyWindowApp.init. Keychain work happens off the main thread — nothing
+    /// Keychain-shaped may delay the first frame of a first launch.
+    func prepare(firstLaunchAfterInstall: Bool) {
+        guard prepared == nil else { return }
+        prepared = Task { [weak self] in
+            let (leftover, current) = await Task.detached(priority: .utility) { () -> (String?, String?) in
+                var leftover: String?
+                if firstLaunchAfterInstall, let id = DeviceSigninKeyStore.storedKeyId() {
+                    // Brief: "Keychain items survive app deletion (precedent: the stale
+                    // credential-hint bug fixed in 6abc53d). On firstLaunchAfterInstall, delete
+                    // any leftover device key."
+                    DeviceSigninKeyStore.delete()
+                    leftover = id
+                }
+                return (leftover, DeviceSigninKeyStore.storedKeyId())
+            }.value
+            guard let self else { return }
+            if let leftover {
+                self.orphanedKeyId = leftover
+                LaunchPhaseLog.mark("key-deleted", "reason=reinstall")
+            }
+            self.keyId = current
+            LaunchPhaseLog.mark("device-key", current == nil ? "none" : "present")
+        }
+    }
+
+    // MARK: - When the automatic attempt may run (AutoSignInGate explains the 14:50:06 bug)
+
+    /// First sight of the cookie jar for this process (WebContainerView.Coordinator.init).
+    func snapshotAtLaunch(sessionValue: String?) {
+        mintTracker.snapshotAtLaunch(sessionValue: sessionValue)
+        gate.observeSessionCookie(present: sessionValue != nil)
+    }
+
+    func takePageRequestedAttempt(sessionCookiePresent: Bool) -> Bool {
+        gate.takePageRequestedAttempt(sessionCookiePresent: sessionCookiePresent)
+    }
+
+    func enteredForeground() {
+        gate.enteredForeground()
+    }
+
+    func takeForegroundAttempt() -> Bool {
+        gate.takeForegroundAttempt()
+    }
+
+    /// The page's `{type:'signedOutByUser'}` — an explicit Sign out. The page has already read the
+    /// key id to send with /auth/logout (so the server revokes it); this removes the local copy and
+    /// makes sure no automatic attempt pops up on the sign-in page that follows.
+    func userSignedOut() {
+        gate.userSignedOut()
+        LaunchPhaseLog.mark("signed-out-by-user")
+        deleteLocalKey(reason: "signed-out")
+    }
+
+    /// Profile -> Security removed a key; if it's this phone's, drop the local copy now.
+    func keyRemovedInProfile(keyId removed: String) {
+        guard removed == keyId else { return }
+        deleteLocalKey(reason: "removed-in-profile")
+    }
+
+    /// Every cookie-jar change (WebContainerView.Coordinator.cookiesDidChange). Detects a sign-out
+    /// by the session cookie disappearing (also catches a web build without `signedOutByUser`), and
+    /// mints a key for a brand-new session if this phone has none.
+    func cookieJarChanged(sessionValue: String?) {
+        if gate.observeSessionCookie(present: sessionValue != nil) {
+            LaunchPhaseLog.mark("signed-out-detected", "session cookie removed")
+            deleteLocalKey(reason: "session-cookie-removed")
+            return
+        }
+        guard let sessionValue else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.prepared?.value
+            guard self.mintTracker.shouldMint(sessionValue: sessionValue, keyAlreadyStored: self.keyId != nil) else { return }
+            await self.mint(sessionCookieHeader: "fw_session=\(sessionValue)", sessionValue: sessionValue)
+        }
+    }
+
+    // MARK: - Sign in with the key
+
+    /// Brief: "If a key exists, read it with an LAContext whose localizedReason is 'Sign in to
+    /// Family Window'. That shows only the Face ID animation. Then call /auth/device-signin."
+    func signIn() async -> Outcome {
+        await prepared?.value
+        guard keyId != nil else { return .noKey }
+        LaunchPhaseLog.mark("key-present")
+
+        let context = LAContext()
+        context.localizedReason = Self.faceIDReason
+        // No "Enter Password" button on the Face ID failure sheet: the fallback for this app is
+        // its own sign-in page (passkey or password + code), not the device passcode.
+        context.localizedFallbackTitle = ""
+
+        var canError: NSError?
+        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError) {
+            let code = canError?.code ?? LAError.Code.biometryNotAvailable.rawValue
+            LaunchPhaseLog.mark("faceid-fail", "unavailable LAError=\(code)")
+            return handle(decision: DeviceSignInFaceIDDecision.forLAErrorCode(code), laCode: code)
+        }
+
+        LaunchPhaseLog.mark("faceid-start")
+        do {
+            // Evaluated explicitly (rather than letting the Keychain read prompt by itself) to get
+            // a real LAError code for the diagnostics; the read below reuses this already-passed
+            // context, so Face ID runs once.
+            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: Self.faceIDReason)
+            LaunchPhaseLog.mark("faceid-ok")
+        } catch {
+            let code = (error as NSError).code
+            let decision = DeviceSignInFaceIDDecision.forLAErrorCode(code)
+            LaunchPhaseLog.mark(decision == .cancelled ? "faceid-cancel" : "faceid-fail", "LAError=\(code)")
+            return handle(decision: decision, laCode: code)
+        }
+
+        let stored: DeviceSigninKeyStore.StoredKey
+        switch DeviceSigninKeyStore.read(using: context) {
+        case .key(let key):
+            stored = key
+        case .notFound:
+            deleteLocalKey(reason: "not-found")
+            return .fallbackToPasskey
+        case .unreadable(let status):
+            // With .biometryCurrentSet this is what a changed Face ID enrolment looks like.
+            deleteLocalKey(reason: "unreadable status=\(status)")
+            return .fallbackToPasskey
+        }
+
+        do {
+            let cookieHeader = try await exchange(stored)
+            LaunchPhaseLog.mark("device-signin-ok")
+            return .signedIn(cookieHeader: cookieHeader)
+        } catch DeviceSignInError.keyInvalid {
+            LaunchPhaseLog.mark("device-signin-failed", "code=device_key_invalid")
+            deleteLocalKey(reason: "server-invalid")
+            return .fallbackToPasskey
+        } catch {
+            let detail = "\(error)"
+            LaunchPhaseLog.mark("device-signin-failed", detail)
+            return .failed(detail: detail)
+        }
+    }
+
+    private func handle(decision: DeviceSignInFaceIDDecision, laCode: Int) -> Outcome {
+        switch decision {
+        case .proceed: // not reachable from an error code; treated as a plain failure
+            return .failed(detail: "LAError=\(laCode)")
+        case .cancelled, .failedKeepKey:
+            return .cancelled(detail: "LAError=\(laCode)")
+        case .fallbackKeepKey:
+            return .fallbackToPasskey
+        case .fallbackDeleteKey:
+            deleteLocalKey(reason: "biometry-unavailable LAError=\(laCode)")
+            return .fallbackToPasskey
+        }
+    }
+
+    private enum DeviceSignInError: Error, CustomStringConvertible {
+        case keyInvalid
+        case http(Int)
+        case noCookie
+        var description: String {
+            switch self {
+            case .keyInvalid: return "device_key_invalid"
+            case .http(let status): return "HTTP \(status)"
+            case .noCookie: return "no fw_session cookie in response"
+            }
+        }
+    }
+
+    private func exchange(_ stored: DeviceSigninKeyStore.StoredKey) async throws -> String {
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/auth/device-signin"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // Same as NativePasskeyAuth: checkOrigin only rejects a present, mismatched Origin; sending
+        // the real one is unambiguous.
+        request.setValue(AppConfig.baseURL.absoluteString, forHTTPHeaderField: "Origin")
+        request.httpBody = try JSONEncoder().encode(["keyId": stored.keyId, "key": stored.key])
+        request.timeoutInterval = 15
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw DeviceSignInError.http(0) }
+        if DeviceSignInServerResponse.isDeviceKeyInvalid(status: http.statusCode, body: data) { throw DeviceSignInError.keyInvalid }
+        guard (200 ..< 300).contains(http.statusCode) else { throw DeviceSignInError.http(http.statusCode) }
+        guard let url = http.url, let fields = http.allHeaderFields as? [String: String],
+              let cookie = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).first(where: { $0.name == "fw_session" })
+        else { throw DeviceSignInError.noCookie }
+        return "\(cookie.name)=\(cookie.value)"
+    }
+
+    // MARK: - Minting (brief: "after any successful sign-in inside the native app ... with no key stored yet")
+
+    private func mint(sessionCookieHeader: String, sessionValue: String) async {
+        // A key Face ID can't open would only ever be an orphan on the server.
+        var canError: NSError?
+        guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError) else {
+            LaunchPhaseLog.mark("key-mint-skipped", "biometry unavailable LAError=\(canError?.code ?? 0)")
+            return
+        }
+        do {
+            let csrfToken = try await Self.fetchCsrfToken(cookieHeader: sessionCookieHeader)
+            var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me/device-signin-keys"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(csrfToken, forHTTPHeaderField: "X-CSRF-Token")
+            request.setValue(sessionCookieHeader, forHTTPHeaderField: "Cookie")
+            request.httpBody = try JSONEncoder().encode(["deviceName": UIDevice.current.name])
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 403 {
+                // reauth_required: this session isn't a fresh full sign-in (e.g. it came from a
+                // device key, or is too old) — expected and final for this session; no retry.
+                LaunchPhaseLog.mark("key-mint-refused", "HTTP 403")
+                return
+            }
+            guard (200 ..< 300).contains(status) else { throw DeviceSignInError.http(status) }
+            struct Minted: Decodable { var id: String; var key: String }
+            let minted = try JSONDecoder().decode(Minted.self, from: data)
+
+            let stored = DeviceSigninKeyStore.StoredKey(keyId: minted.id, key: minted.key)
+            let saveStatus = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored) }.value
+            guard saveStatus == errSecSuccess else {
+                LaunchPhaseLog.mark("key-store-failed", "status=\(saveStatus)")
+                await Self.revokeOnServer(keyId: minted.id, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
+                return
+            }
+            keyId = minted.id
+            LaunchPhaseLog.mark("key-minted")
+            if let orphan = orphanedKeyId {
+                orphanedKeyId = nil
+                await Self.revokeOnServer(keyId: orphan, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
+            }
+        } catch {
+            LaunchPhaseLog.mark("key-mint-failed", "\(error)")
+            mintTracker.allowRetry(sessionValue: sessionValue)
+        }
+    }
+
+    /// Best effort (404 for someone else's or an already-revoked key is fine).
+    private static func revokeOnServer(keyId: String, cookieHeader: String, csrfToken: String) async {
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me/device-signin-keys/\(keyId)"))
+        request.httpMethod = "DELETE"
+        request.setValue(csrfToken, forHTTPHeaderField: "X-CSRF-Token")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        let status = ((try? await URLSession.shared.data(for: request))?.1 as? HTTPURLResponse)?.statusCode ?? 0
+        LaunchPhaseLog.mark("key-revoked-on-server", "HTTP \(status)")
+    }
+
+    private static func fetchCsrfToken(cookieHeader: String) async throws -> String {
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me"))
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(status) else { throw DeviceSignInError.http(status) }
+        struct MeResponse: Decodable { var csrfToken: String }
+        return try JSONDecoder().decode(MeResponse.self, from: data).csrfToken
+    }
+
+    /// True when `GET /me` says signed out (401), or there's no session cookie at all. A network
+    /// error counts as "don't know" -> false, so a flaky connection never pops Face ID unasked.
+    static func isSignedOut(sessionValue: String?) async -> Bool {
+        guard let sessionValue else { return true }
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me"))
+        request.setValue("fw_session=\(sessionValue)", forHTTPHeaderField: "Cookie")
+        request.timeoutInterval = 10
+        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+        return (response as? HTTPURLResponse)?.statusCode == 401
+    }
+
+    // MARK: -
+
+    private func deleteLocalKey(reason: String) {
+        let hadKey = keyId != nil
+        keyId = nil
+        // Synchronous on purpose (one fast SecItemDelete, never on the first-frame path): a
+        // detached delete could land *after* the save of a key minted by a quick sign-in straight
+        // after this sign-out, wiping the new key.
+        DeviceSigninKeyStore.delete()
+        if hadKey { LaunchPhaseLog.mark("key-deleted", "reason=\(reason)") }
+        Self.log.notice("device sign-in key deleted (\(reason, privacy: .public))")
+    }
+}

@@ -9,6 +9,9 @@ struct FamilyWindowApp: App {
         // Brief: "the app POSTs its launch-phase ring buffer ... on every cold launch, ~20s after
         // launch" — the real-device timings the Simulator never reproduces.
         LaunchDiagnosticsUploader.scheduleColdLaunchUpload()
+        // "Straight to Face ID": loads the device sign-in key's id (off the main thread) and, on
+        // the first launch after an install, deletes a key a previous install left behind.
+        DeviceSignIn.shared.prepare(firstLaunchAfterInstall: LaunchPhaseLog.firstLaunchAfterInstall)
         // Off the main thread: nothing Keychain-shaped may delay the first frame on a first
         // launch. Removes the stale remembered passkey id earlier builds left behind (it survives
         // deleting the app) — see NativePasskeyAuth.run for the bug it caused.

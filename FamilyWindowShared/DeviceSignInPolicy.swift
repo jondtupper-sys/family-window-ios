@@ -1,0 +1,138 @@
+import Foundation
+import LocalAuthentication
+
+/// The pure, OS-call-free decisions behind "straight to Face ID" (DeviceSignIn.swift) — kept in
+/// FamilyWindowShared only so FamilyWindowShareTests can compile and test them headlessly; the
+/// Share Extension itself never uses any of this (it never signs in, and never sees the device
+/// sign-in key, which lives in an access group only the container app has).
+
+/// What to do after the Face ID prompt (LAContext.evaluatePolicy) for a stored device sign-in key.
+enum DeviceSignInFaceIDDecision: Equatable {
+    /// Face matched — read the key and exchange it.
+    case proceed
+    /// The person said no (Cancel, swiped away, app/system interrupted). Leave them on the
+    /// sign-in page with NOTHING else popping up — in particular no automatic passkey sheet, which
+    /// would just ask the same question again.
+    case cancelled
+    /// Face didn't match. Keep the key (it's fine; the face wasn't) and, like a cancel, don't stack
+    /// a passkey sheet on top — the person can tap "Sign in with Face ID" or use their password.
+    case failedKeepKey
+    /// Face ID can't run right now (locked out after too many tries, or an odd transient state) but
+    /// the key is still good for later: fall back to the passkey attempt, which can use the passcode.
+    case fallbackKeepKey
+    /// Face ID is gone from this phone (turned off, no faces enrolled, no passcode): a
+    /// `.biometryCurrentSet` item can never be read again. Delete it and fall back to the passkey.
+    case fallbackDeleteKey
+
+    /// `code` is the LAError code from evaluatePolicy/canEvaluatePolicy, or nil on success.
+    static func forLAErrorCode(_ code: Int?) -> DeviceSignInFaceIDDecision {
+        guard let code else { return .proceed }
+        switch LAError.Code(rawValue: code) {
+        case .userCancel, .appCancel, .systemCancel, .userFallback:
+            return .cancelled
+        case .authenticationFailed:
+            return .failedKeepKey
+        case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet:
+            return .fallbackDeleteKey
+        default: // .biometryLockout, .notInteractive, .invalidContext, anything newer
+            return .fallbackKeepKey
+        }
+    }
+}
+
+/// `POST /api/v1/auth/device-signin` answers a revoked/unknown/wrong key and a disabled user all
+/// with 401 `{error:{code:'device_key_invalid'}}` (apps/api/src/routes/auth.ts) — the one answer
+/// that means "delete your local copy". Anything else (offline, 429, 5xx) keeps the key.
+enum DeviceSignInServerResponse {
+    static func isDeviceKeyInvalid(status: Int, body: Data) -> Bool {
+        guard status == 401 else { return false }
+        struct Envelope: Decodable { struct Inner: Decodable { var code: String }; var error: Inner }
+        return (try? JSONDecoder().decode(Envelope.self, from: body))?.error.code == "device_key_invalid"
+    }
+}
+
+/// When the automatic sign-in attempt (Face ID key, or the passkey when there's no key) may run.
+/// Brief: "only on cold launch or return to foreground, never immediately after the user signs
+/// out". Real bug this fixes (2026-12-18 14:50:06): `login-options` fired 70ms after
+/// `/auth/logout` — the app had launched signed in, so the page's own "signed out, try
+/// automatically" message (posted every time the sign-in screen mounts) was never consumed until
+/// Jon signed out, and then it fired straight away.
+///
+/// Two independent ways a sign-out is recognised, so this holds even for a web build that predates
+/// the explicit message:
+///   1. the page's `{type:'signedOutByUser'}`, posted before it even calls /auth/logout;
+///   2. the session cookie going from present to absent while the app is running (the logout
+///      response's `Max-Age=0` is the only thing that ever removes it).
+struct AutoSignInGate {
+    /// True on cold launch; re-armed on every return to foreground; spent by the first attempt.
+    private(set) var armed = true
+    private var sessionCookieSeen = false
+
+    /// Feed every observation of the cookie jar. Returns true exactly when the session cookie has
+    /// just disappeared (present -> absent) — a sign-out — which also disarms the gate.
+    @discardableResult
+    mutating func observeSessionCookie(present: Bool) -> Bool {
+        defer { sessionCookieSeen = present }
+        if sessionCookieSeen && !present {
+            armed = false
+            return true
+        }
+        return false
+    }
+
+    mutating func userSignedOut() {
+        armed = false
+    }
+
+    /// The app came back to the foreground: one fresh chance, decided by the app itself (it checks
+    /// /me), regardless of how the previous session ended. The cookie tracking deliberately carries
+    /// on untouched — after a sign-out it's already "not seen"; while signed in it must stay "seen",
+    /// or a later sign-out wouldn't be recognised.
+    mutating func enteredForeground() {
+        armed = true
+    }
+
+    /// The page asked for an automatic attempt (`{type:'signedOut', auto:true}`). `sessionCookiePresent`
+    /// is read fresh from the cookie jar at that moment. True = go ahead (and the gate is now spent).
+    mutating func takePageRequestedAttempt(sessionCookiePresent: Bool) -> Bool {
+        if observeSessionCookie(present: sessionCookiePresent) { return false }
+        guard armed else { return false }
+        armed = false
+        return true
+    }
+
+    /// The app's own foreground check. Spends the chance whether or not the person turns out to be
+    /// signed out (call it BEFORE checking /me): if they're signed in, a later Sign out must not
+    /// find the gate still armed. True = go ahead with the check.
+    mutating func takeForegroundAttempt() -> Bool {
+        guard armed else { return false }
+        armed = false
+        return true
+    }
+}
+
+/// When to mint a device sign-in key: once per *new* session this process sees (a sign-in that
+/// just happened), never for the session cookie that was already there at launch — the server
+/// would refuse that one anyway (it only mints from a sign-in in the last ~10 minutes), so trying
+/// would just be a wasted request on every launch.
+struct DeviceKeyMintTracker {
+    private var launchSessionValue: String??  // nil = not snapshotted yet; .some(nil) = no cookie at launch
+    private var attempted: Set<String> = []
+
+    mutating func snapshotAtLaunch(sessionValue: String?) {
+        if launchSessionValue == nil { launchSessionValue = .some(sessionValue) }
+    }
+
+    /// True = mint now for this session (and it's recorded, so each session is tried at most once).
+    mutating func shouldMint(sessionValue: String, keyAlreadyStored: Bool) -> Bool {
+        guard !keyAlreadyStored, let launch = launchSessionValue else { return false }
+        guard sessionValue != launch, !attempted.contains(sessionValue) else { return false }
+        attempted.insert(sessionValue)
+        return true
+    }
+
+    /// A transient failure (offline, server restarting) may try again on the next cookie change.
+    mutating func allowRetry(sessionValue: String) {
+        attempted.remove(sessionValue)
+    }
+}

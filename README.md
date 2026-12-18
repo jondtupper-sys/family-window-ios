@@ -927,6 +927,51 @@ web/API half** (contracts below, also in NativePasskeyBridge.swift's header).
 - Token POST: `POST /api/v1/me/apns-tokens` with the web view's session cookie + CSRF token
   (CurrentSession.swift).
 
+## Straight to Face ID: device sign-in key (2026-12-18)
+
+Jon: opening the app signed out should show only the Face ID animation and sign him in. The
+passkey path always gets iOS's own "Use Passkey" sheet first, and no app can skip it. So after a
+normal sign-in the app now holds a **device sign-in key** behind Face ID and trades it for a
+session. Server side, migration and threat model: `../family-window` (`routes/deviceSigninKeys.ts`,
+`POST /auth/device-signin`, docs/security.md "Device sign-in keys").
+
+- **Minting** (`DeviceSignIn.swift`): when a *new* session cookie appears (web password/TOTP form
+  or native passkey — `cookiesDidChange`, not the cookie that was already there at launch) and no
+  key is stored, it checks Face ID is usable, then `GET /me` (CSRF) and
+  `POST /me/device-signin-keys`. The server only mints from a full sign-in in the last 10 minutes.
+- **Storage** (`DeviceSigninKeyStore.swift`): `{keyId, key}` in one Keychain item:
+  - `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` + `.biometryCurrentSet`, not synchronizable;
+  - in a new **container-app-only** access group, `…familywindow.devicesignin` (project.yml). The
+    existing shared group is the Share Extension's too, and is also the app's own
+    application-identifier group;
+  - the key id sits in `kSecAttrGeneric`, readable without Face ID.
+- **Automatic sign-in** (cold launch: the page's `signedOut auto:true`; return to foreground: native
+  checks `/me` itself):
+  - key present → Face ID only ("Sign in to Family Window") → `POST /auth/device-signin` → the
+    same cookie + reload as the passkey path;
+  - no key → the existing passkey attempt;
+  - cancel or face mismatch → stay on the sign-in page, nothing on top;
+  - `device_key_invalid`, Face ID turned off or enrolment changed → delete the key, then the
+    passkey attempt;
+  - lockout → passkey attempt, key kept.
+- **Never straight after a sign-out** (the 14:50:06 bug, `login-options` 70ms after `/auth/logout`).
+  `AutoSignInGate` (FamilyWindowShared/DeviceSignInPolicy.swift) allows one attempt per cold
+  launch / foreground. A sign-out is recognised two ways:
+  - the page's new `{type:'signedOutByUser'}`, posted before `/auth/logout`;
+  - the session cookie disappearing, which also covers older web builds.
+- **Sign-out** deletes the local key; the web sends its id with `/auth/logout` so the server
+  revokes it (`window.FamilyWindowNative.deviceSignInKeyId`, kept current live).
+- **Reinstall**: on `firstLaunchAfterInstall` a leftover key is deleted, and revoked on the server
+  after the next sign-in.
+- **Diagnostics** (LaunchPhaseLog → server), never the secret:
+  - `device-key`, `key-present`, `faceid-start`/`-ok`/`-cancel`/`-fail LAError=N`;
+  - `device-signin-ok`/`-failed`, `key-minted`, `key-mint-refused`/`-failed`/`-skipped`,
+    `key-store-failed`, `key-deleted reason=…`;
+  - `signed-out-by-user`, `signed-out-detected`, `auto-signin-skipped`, `auto-signin-foreground`.
+- **Tests**: `DeviceSignInPolicyTests` (FamilyWindowShareTests) cover the Face ID outcome mapping,
+  `device_key_invalid` detection, the gate (including the sign-out bug), and when to mint. The
+  real Face ID prompt and the biometry-gated Keychain read can't run headlessly.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

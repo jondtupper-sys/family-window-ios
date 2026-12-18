@@ -67,6 +67,10 @@ targets:
         # Split Worker's own API sim) without an ATS block.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # "Straight to Face ID" (DeviceSignIn.swift): reading the device sign-in key from the
+        # Keychain is gated by Face ID, and iOS refuses Face ID without this string (it's shown
+        # once, in the system's own "Allow Family Window to use Face ID?" prompt).
+        NSFaceIDUsageDescription: Family Window uses Face ID to sign you straight in.
         # The Share Extension's "Open Family Window and sign in first" button opens this.
         CFBundleURLTypes:
           - CFBundleURLSchemes:
@@ -79,6 +83,11 @@ targets:
           - group.uk.co.tuppernet.familywindow
         keychain-access-groups:
           - $(AppIdentifierPrefix)uk.co.tuppernet.familywindow
+          # Container app only (the Share Extension's list below doesn't have it): the device
+          # sign-in key lives here (DeviceSigninKeyStore.swift), out of reach of the extension.
+          # The first entry above stays first — it's the default group for items that don't name
+          # one, and also equals this app's own application identifier, which the extension shares.
+          - $(AppIdentifierPrefix)uk.co.tuppernet.familywindow.devicesignin
         # Required for navigator.credentials (passkeys) to work at all inside this WKWebView —
         # without it, WebAuthn calls from family.tuppernet.co.uk fail/are refused by WebKit
         # regardless of anything the web app does. The matching

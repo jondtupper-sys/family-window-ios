@@ -34,20 +34,45 @@ import WebKit
 ///     CSP's connect-src) and `takenAt` (when present) is day-precision —
 ///     `{precision:'day', year, month, day}`, matching the web's own EventDate shape. `append:false`
 ///     frees the previous pick's files; `append:true` keeps them reachable.
+///   - **Straight to Face ID** (DeviceSignIn.swift): `deviceSignIn: true` plus
+///     `deviceSignInKeyId: '<id>' | null` — the id (never the secret) of the device sign-in key this
+///     phone holds, kept current live by WebContainerView.Coordinator.refreshDeviceSignInBridge.
+///     The page posts `{type:'signedOutByUser'}` on an explicit Sign out, BEFORE calling
+///     /auth/logout (with `{keyId}` in the body so the server revokes it): native deletes its local
+///     key and skips the automatic attempt on the sign-in page that follows. Profile -> Security
+///     posts `{type:'deviceSignInKeyRemoved', keyId}` after removing this phone's key. The
+///     existing `{type:'signedOut', auto:true}` now tries the device key first (Face ID only), then
+///     the passkey; results come back on the same `FamilyWindowNativeResult` callback.
 ///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
 ///     permission prompt native already shows automatically right after a successful sign-in
 ///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.
 ///     A tapped notification calls `window.FamilyWindowNativeOpenItem({itemId})` once the page
 ///     has rendered; if the page doesn't define it, native loads `/?item=<itemId>` instead.
 enum NativePasskeyBridge {
-    static let bridgeScript: WKUserScript = {
+    /// Rebuilt whenever the device sign-in key changes (a user script is fixed once added, so the
+    /// Coordinator swaps it — see refreshDeviceSignInBridge — for the next page load).
+    static func bridgeScript(deviceSignInKeyId: String?) -> WKUserScript {
         // The confirmation line reuses the existing fwDiagnostics handler (not a new concept) —
         // cheap, permanent evidence in os_log that the bridge actually loaded, both for this
         // worker's own verification and for anyone debugging a real report later.
         let source = """
-        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true };
+        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true, deviceSignIn: true, deviceSignInKeyId: \(jsLiteral(deviceSignInKeyId)) };
         try { window.webkit.messageHandlers.fwDiagnostics.postMessage({ kind: 'native-bridge-loaded', detail: 'FamilyWindowNative installed' }); } catch (e) {}
         """
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-    }()
+    }
+
+    /// Updates the already-loaded page in place (no reload) — e.g. a key minted right after a
+    /// password sign-in, which never reloads the page.
+    static func liveKeyIdUpdate(deviceSignInKeyId: String?) -> String {
+        "if (window.FamilyWindowNative) { window.FamilyWindowNative.deviceSignInKeyId = \(jsLiteral(deviceSignInKeyId)); }"
+    }
+
+    /// A JSON-encoded string (or `null`) — never string interpolation of raw text into JS.
+    private static func jsLiteral(_ value: String?) -> String {
+        guard let value, let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let array = String(data: data, encoding: .utf8)
+        else { return "null" }
+        return String(array.dropFirst().dropLast())
+    }
 }

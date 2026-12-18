@@ -84,6 +84,21 @@ struct WebContainerView: UIViewRepresentable {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(handleOpenItemNotification(_:)), name: OpenItemNotification.name, object: nil
             )
+            // "Straight to Face ID" (DeviceSignIn.swift): keep the page's view of the key id
+            // current, and give the automatic sign-in one fresh chance on every return to the
+            // foreground (brief: "only on cold launch or return to foreground").
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(refreshDeviceSignInBridge), name: DeviceSignIn.keyIdChanged, object: nil
+            )
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil
+            )
+            // The cookie jar as it was at launch: a session cookie already there is not a new
+            // sign-in (so nothing to mint for), and lets a later disappearance be seen as a sign-out.
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                let value = cookies.first(where: { $0.name == "fw_session" })?.value
+                Task { @MainActor in DeviceSignIn.shared.snapshotAtLaunch(sessionValue: value) }
+            }
         }
 
         deinit {
@@ -126,10 +141,8 @@ struct WebContainerView: UIViewRepresentable {
             configuration.allowsInlineMediaPlayback = true
             let handler = WeakScriptMessageHandler(self)
             configuration.userContentController.add(handler, name: "fwDiagnostics")
-            configuration.userContentController.addUserScript(WebDiagnostics.forwardingScript)
-            configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
             configuration.userContentController.add(handler, name: "fwNative")
-            configuration.userContentController.addUserScript(NativePasskeyBridge.bridgeScript)
+            installUserScripts(on: configuration.userContentController)
             configuration.setURLSchemeHandler(NativeFileSchemeHandler.shared, forURLScheme: NativeFileSchemeHandler.scheme)
 
             let webView = WKWebView(frame: host?.bounds ?? .zero, configuration: configuration)
@@ -159,6 +172,24 @@ struct WebContainerView: UIViewRepresentable {
             host?.embed(webView)
             self.webView = webView
             LaunchPhaseLog.mark("webview-created", host?.window == nil ? "not-in-window-yet" : "in-window")
+        }
+
+        private func installUserScripts(on controller: WKUserContentController) {
+            controller.addUserScript(WebDiagnostics.forwardingScript)
+            controller.addUserScript(WebDiagnostics.renderDetectionScript)
+            controller.addUserScript(NativePasskeyBridge.bridgeScript(deviceSignInKeyId: MainActor.assumeIsolated { DeviceSignIn.shared.keyId }))
+        }
+
+        /// The device sign-in key was minted or deleted: swap the document-start bridge script (for
+        /// the next load) and update the page already on screen in place, so a sign-out right now
+        /// sends the right key id to /auth/logout.
+        @objc private func refreshDeviceSignInBridge() {
+            guard let webView else { return }
+            let controller = webView.configuration.userContentController
+            controller.removeAllUserScripts()
+            installUserScripts(on: controller)
+            let keyId = MainActor.assumeIsolated { DeviceSignIn.shared.keyId }
+            webView.evaluateJavaScript(NativePasskeyBridge.liveKeyIdUpdate(deviceSignInKeyId: keyId), completionHandler: nil)
         }
 
         func tearDownWebView() {
@@ -305,6 +336,15 @@ struct WebContainerView: UIViewRepresentable {
             case "pickPhotos":
                 handlePickPhotos(body)
                 return
+            case "signedOutByUser":
+                // Posted by the page BEFORE it calls /auth/logout (apps/web App.tsx handleLogout).
+                MainActor.assumeIsolated { DeviceSignIn.shared.userSignedOut() }
+                return
+            case "deviceSignInKeyRemoved":
+                if let keyId = body["keyId"] as? String {
+                    MainActor.assumeIsolated { DeviceSignIn.shared.keyRemovedInProfile(keyId: keyId) }
+                }
+                return
             default:
                 break
             }
@@ -321,8 +361,8 @@ struct WebContainerView: UIViewRepresentable {
             let auto = (body["auto"] as? Bool) ?? false
             switch type {
             case "signedOut" where auto:
-                passkeyTask = Task { [weak self] in
-                    await self?.runNativePasskey(auto: true)
+                passkeyTask = Task { @MainActor [weak self] in
+                    await self?.runPageRequestedAutoSignIn()
                     self?.passkeyTask = nil
                 }
             case "requestPasskeySignIn":
@@ -433,6 +473,70 @@ struct WebContainerView: UIViewRepresentable {
                 // reason; the automatic attempt shows nothing at all (brief).
                 await reportNativeResult(ok: false, auto: auto, code: code, reason: reason)
             }
+        }
+
+        // MARK: - Automatic sign-in: device key (Face ID only) first, then the passkey
+        // (DeviceSignIn.swift / AutoSignInGate explain when each may run).
+
+        /// The page's `{type:'signedOut', auto:true}`, posted every time the sign-in screen mounts.
+        /// Only acted on once per cold launch / foreground, and never straight after a sign-out
+        /// (brief: at 14:50:06 a passkey attempt fired 70ms after /auth/logout). A skipped attempt
+        /// still answers the page, so its "Signing in with Face ID…" state ends at once.
+        @MainActor
+        private func runPageRequestedAutoSignIn() async {
+            let sessionValue = await currentSessionCookieValue()
+            guard DeviceSignIn.shared.takePageRequestedAttempt(sessionCookiePresent: sessionValue != nil) else {
+                LaunchPhaseLog.mark("auto-signin-skipped", "not a cold launch/foreground, or just signed out")
+                await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: "auto attempt skipped")
+                return
+            }
+            await runAutomaticSignIn()
+        }
+
+        /// Back from the background while signed out: same automatic attempt as a cold launch. The
+        /// page doesn't remount on a foreground, so native checks `/me` itself first. Not on the
+        /// cold launch's own foreground notification (nothing has rendered yet — the page's own
+        /// message covers that), and never while a ceremony or the photo picker is up.
+        @objc private func handleWillEnterForeground() {
+            MainActor.assumeIsolated { DeviceSignIn.shared.enteredForeground() }
+            guard hasRenderedOnce, passkeyTask == nil, pickerTask == nil else { return }
+            passkeyTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Spent before the /me check (AutoSignInGate.takeForegroundAttempt says why).
+                if DeviceSignIn.shared.takeForegroundAttempt() {
+                    let sessionValue = await self.currentSessionCookieValue()
+                    if await DeviceSignIn.isSignedOut(sessionValue: sessionValue) {
+                        LaunchPhaseLog.mark("auto-signin-foreground")
+                        await self.runAutomaticSignIn()
+                    }
+                }
+                self.passkeyTask = nil
+            }
+        }
+
+        /// Brief: key present -> Face ID only, then /auth/device-signin, then the same cookie +
+        /// reload as the passkey path. No key -> the existing automatic passkey attempt. Cancel ->
+        /// stay on the sign-in page with nothing on top. `device_key_invalid`, Face ID gone or
+        /// locked out -> (key deleted where it can never work again) the passkey attempt.
+        @MainActor
+        private func runAutomaticSignIn() async {
+            switch await DeviceSignIn.shared.signIn() {
+            case .signedIn(let cookieHeader):
+                await applySessionCookie(cookieHeader)
+            case .noKey, .fallbackToPasskey:
+                await runNativePasskey(auto: true)
+            case .cancelled(let detail):
+                await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: detail)
+            case .failed(let detail):
+                await reportNativeResult(ok: false, auto: true, code: "failed", reason: detail)
+            }
+        }
+
+        private func currentSessionCookieValue() async -> String? {
+            let cookies = await withCheckedContinuation { (continuation: CheckedContinuation<[HTTPCookie], Never>) in
+                WKWebsiteDataStore.default().httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+            }
+            return cookies.first(where: { $0.name == "fw_session" })?.value
         }
 
         // MARK: - Native passkey registration (brief, after a real device report — see README's
@@ -606,6 +710,12 @@ struct WebContainerView: UIViewRepresentable {
 
         func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
             Task { @MainActor in signInBridge.cookieStoreDidChange(cookieStore) }
+            // DeviceSignIn: a new session (any sign-in — web password/TOTP form, native passkey)
+            // mints the Face ID key; the session cookie vanishing is a sign-out.
+            cookieStore.getAllCookies { cookies in
+                let value = cookies.first(where: { $0.name == "fw_session" })?.value
+                Task { @MainActor in DeviceSignIn.shared.cookieJarChanged(sessionValue: value) }
+            }
         }
     }
 }
