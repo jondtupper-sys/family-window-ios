@@ -23,6 +23,7 @@ struct WebContainerView: UIViewRepresentable {
         configuration.allowsInlineMediaPlayback = true
         configuration.userContentController.add(context.coordinator, name: "fwDiagnostics")
         configuration.userContentController.addUserScript(WebDiagnostics.forwardingScript)
+        configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -61,9 +62,16 @@ struct WebContainerView: UIViewRepresentable {
 
         private var watchdog: DispatchWorkItem?
         /// Guards onPageReady/onLoadFailure so exactly one of them fires per `startLoad()` —
-        /// whichever happens first among didFinish, didFail(ProvisionalNavigation), and the
-        /// watchdog timing out.
+        /// whichever happens first among the "app-rendered" JS signal, didFail
+        /// (ProvisionalNavigation), and the watchdog timing out for the second time.
         private var settled = false
+        /// Confirmed live (first-cold-launch-after-install report, fixed by closing and
+        /// reopening): didFinish can fire — and did, on a real device — while the JS app
+        /// underneath never actually paints, consistent with the WebContent process's first-ever
+        /// spin-up being slow. One silent reload is given the benefit of the doubt before the
+        /// real error screen appears; this flag tracks whether that's already happened for the
+        /// current `startLoad()`.
+        private var hasReloadedOnce = false
 
         init(signInBridge: SignInBridge, onPageReady: @escaping () -> Void, onLoadFailure: @escaping () -> Void) {
             self.signInBridge = signInBridge
@@ -71,20 +79,38 @@ struct WebContainerView: UIViewRepresentable {
             self.onLoadFailure = onLoadFailure
         }
 
-        /// (Re)starts loading the production URL and arms a ~10s watchdog — brief: "If the first
-        /// load fails or the page hasn't rendered within ~10s, show a friendly native error
-        /// screen ... instead of a blank colour." `didFinish` is WebKit's own "the main frame
-        /// finished loading" signal, the closest thing to "rendered" available without deeper
-        /// cooperation from the page itself.
+        /// (Re)starts loading the production URL and arms the render watchdog. "Ready" is no
+        /// longer didFinish (WebKit's own "the main frame finished loading", which can be true
+        /// with nothing actually painted) — it's the "app-rendered" message from
+        /// WebDiagnostics.renderDetectionScript, which polls for real DOM content.
         func startLoad() {
             settled = false
+            hasReloadedOnce = false
+            armWatchdog()
+            webView?.load(URLRequest(url: AppConfig.baseURL))
+        }
+
+        /// ~8s: brief — "If it hasn't rendered within ~8s, reload the web view automatically
+        /// once (silently), and only then show the error screen with Try again."
+        private func armWatchdog() {
             watchdog?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                self?.fail(reason: "watchdog: page not ready within 10s")
+                self?.handleWatchdogTimeout()
             }
             watchdog = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
-            webView?.load(URLRequest(url: AppConfig.baseURL))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: item)
+        }
+
+        private func handleWatchdogTimeout() {
+            guard !settled else { return }
+            if !hasReloadedOnce {
+                hasReloadedOnce = true
+                WebDiagnostics.log.error("app not rendered within 8s — reloading silently once")
+                webView?.reload()
+                armWatchdog() // the reload gets its own fresh 8s window before giving up for real
+            } else {
+                fail(reason: "app still not rendered after one silent reload")
+            }
         }
 
         private func fail(reason: String) {
@@ -95,20 +121,28 @@ struct WebContainerView: UIViewRepresentable {
             onLoadFailure()
         }
 
+        private func markRendered() {
+            guard !settled else { return }
+            settled = true
+            watchdog?.cancel()
+            onPageReady()
+        }
+
         @objc func handleRefresh(_ sender: UIRefreshControl) {
             webView?.reload()
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             WebDiagnostics.handle(message: message)
+            if let body = message.body as? [String: Any], body["kind"] as? String == "app-rendered" {
+                markRendered()
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.scrollView.refreshControl?.endRefreshing()
-            guard !settled else { return }
-            settled = true
-            watchdog?.cancel()
-            onPageReady()
+            // Deliberately does NOT call onPageReady — see startLoad()'s comment. WebKit finishing
+            // the navigation is not the same thing as the page having painted anything.
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

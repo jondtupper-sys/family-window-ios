@@ -165,6 +165,14 @@ private struct ReadySheet: View {
                         if model.isAddingNewPerson {
                             AddNewPersonCard(model: model)
                         } else {
+                            // Shows exactly who will be tagged, unambiguously, before Send —
+                            // the safety net against a stray/extra selection (confirmed live:
+                            // an upload tagged an extra person neither tile feedback nor the
+                            // person sending it had caught beforehand).
+                            if !model.selectedPeople.isEmpty {
+                                SelectedPeopleChipRow(people: model.selectedPeople, onRemove: model.toggle)
+                            }
+
                             PeopleSearchField(text: $model.searchText)
                                 .focused($searchFocused)
 
@@ -284,6 +292,41 @@ private struct AttachmentThumbnail: View {
     }
 }
 
+/// "Show the selected people as a chip row above the grid, with ✕ to remove, exactly like the
+/// web app" (brief) — apps/web's PeoplePicker.tsx renders exactly this, directly above its own
+/// search input. `onRemove` is literally `model.toggle` — a selected person is, by definition,
+/// already selected, so toggling them again is the removal.
+private struct SelectedPeopleChipRow: View {
+    let people: [Person]
+    let onRemove: (Person) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(people) { person in
+                    Button {
+                        onRemove(person)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(person.relationship.isEmpty ? person.name : "\(person.name) · \(person.relationship)")
+                                .font(.system(size: 14, weight: .semibold))
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 12)
+                        .background(GoldenHour.accent)
+                        .foregroundStyle(GoldenHour.onAccent)
+                        .clipShape(Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
 private struct PeopleSearchField: View {
     @Binding var text: String
 
@@ -334,32 +377,50 @@ private struct PersonTile: View {
     }
 
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                ZStack {
-                    Circle()
-                        .fill(GoldenHour.avatarColor(forNameSeed: person.name))
-                        .frame(width: 40, height: 40)
-                    Text(initial)
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                Text(person.name)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.ink)
-                if !person.relationship.isEmpty {
-                    Text(person.relationship)
-                        .font(.system(size: 12))
+        Button {
+            // Instant, unmistakable confirmation a tap landed — confirmed live that a plain
+            // colour-fill change alone wasn't reliably perceived as "it worked" on a real
+            // device ("it didn't confirm me when I tapped"). A haptic can't be missed or
+            // misread the way a subtle colour change can.
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 6) {
+                    ZStack {
+                        Circle()
+                            .fill(GoldenHour.avatarColor(forNameSeed: person.name))
+                            .frame(width: 40, height: 40)
+                        Text(initial)
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    Text(person.name)
+                        .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
-                        .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.muted)
+                        .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.ink)
+                    if !person.relationship.isEmpty {
+                        Text(person.relationship)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                            .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.muted)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .padding(.horizontal, 6)
+                .background(selected ? GoldenHour.accent : GoldenHour.surface2)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(GoldenHour.onAccent, GoldenHour.accentDark)
+                        .background(Circle().fill(.white))
+                        .offset(x: 6, y: -6)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .padding(.horizontal, 6)
-            .background(selected ? GoldenHour.accent : GoldenHour.surface2)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
         }
         // Without an explicit .contentShape, a Button whose label ends in .background()+
         // .clipShape() can fail to register taps across its full visual area on some SwiftUI/iOS
@@ -369,6 +430,7 @@ private struct PersonTile: View {
         // context can't apply any other implicit style either.
         .buttonStyle(.plain)
         .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.15), value: selected)
     }
 }
 

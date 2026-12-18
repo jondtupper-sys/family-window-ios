@@ -177,3 +177,23 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.sharepreview
         TARGETED_DEVICE_FAMILY: "1,2"
+
+  # Real XCTest unit test target (brief: "add a unit or UI-logic test that toggling A then B
+  # yields exactly [A, B], and toggling A twice yields []") — tests ShareSheetViewModel's
+  # selection logic directly, headlessly runnable via `xcodebuild test`. Hostless (no
+  # TEST_HOST/BUNDLE_LOADER) — the logic under test has no UIKit-app-lifecycle dependency.
+  FamilyWindowShareTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FamilyWindowShareTests
+      - path: FamilyWindowShare
+        excludes:
+          - "Info.plist"
+      - path: FamilyWindowShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.sharetests
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES

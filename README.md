@@ -431,6 +431,66 @@ each bug and why the fix removes it), not by an interactive re-test — no
 sanctioned way exists to simulate a real tap on either the Simulator or a
 device.
 
+## Selection feedback + first-cold-launch render detection (2026-12-18)
+
+Two more real-device bugs, reported after the fixes above shipped and
+sharing worked for the first time: tapping a people tile gave no visible
+confirmation and an extra/wrong person ended up tagged (server evidence:
+`people_json` had two people when only one was intended); and the first
+cold launch after a fresh install sometimes got stuck on the brown
+background, fixed by closing and reopening the app.
+
+**Selection feedback**: couldn't find a definitive logic bug from code
+alone — `ShareSheetViewModel.toggle`/`selectedPeople` are correct (now
+covered by `FamilyWindowShareTests`, see below) and `PersonTile`'s
+`selected` binding was already wired correctly. The most likely real
+explanation is that a plain background-colour change alone is too subtle
+to register as "confirmed" on a real device at a glance — which is
+exactly what the brief asked to fix regardless of root cause:
+- `PersonTile` now shows a white-circled accent checkmark badge over the
+  top-right corner when selected (not just a fill change), with a
+  `UIImpactFeedbackGenerator(style: .light)` haptic on every tap — a
+  haptic can't be missed or misread the way a subtle colour change can.
+- A **chip row** (`SelectedPeopleChipRow`) now shows exactly who's
+  selected, with ✕ to remove, directly above the search field — same
+  placement as apps/web's own PeoplePicker.tsx. This is the actual safety
+  net against "wrong person tagged": even if a stray tap ever selects an
+  unintended person, it's immediately visible and one tap to undo, before
+  Send.
+- New `FamilyWindowShareTests` target (real `xcodebuild test`, hostless):
+  confirms toggling A then B yields exactly `[A, B]`, toggling A twice
+  yields `[]`, and selection is keyed by name only (relationship-
+  agnostic, matching `Person.id`) — 5 tests, all passing. Proves the
+  *data* is correct; a redraw/hit-test issue, if one still exists on a
+  specific device, is now outside what this test (or any test) can catch
+  — there's no sanctioned way to simulate a real tap to verify that part
+  interactively.
+
+**First-cold-launch stuck render**: `didFinish` (WKNavigationDelegate) only
+means WebKit's own "the main frame finished loading" — proven
+(`WebContainerView.swift`) to be insufficient by itself: it can fire
+while the JS app underneath has never painted anything, consistent with
+the WebContent process's first-ever spin-up (on a just-installed app)
+being slower than normal. Fixed by switching the real "ready" signal from
+`didFinish` to a JS-reported "app-rendered" message
+(`WebDiagnostics.renderDetectionScript`, polling
+`document.querySelector('#root')?.children.length > 0`), with a two-step
+watchdog: ~8s without rendering reloads the page silently once; a second
+~8s without rendering after that shows the real error screen.
+
+**Could not reproduce the original stuck state** — 4 fresh
+uninstall-then-install-then-cold-launch cycles against real production,
+in dark mode (the brown colour is the PWA's own dark-mode-only inline
+background), all rendered correctly within ~1s. Consistent with the
+original "stuck brown screen" task's own finding that the Simulator never
+reproduces this family of bug. **Directly verified the new watchdog
+mechanism itself works as designed**, independent of reproducing the
+original trigger: pointed the app at a local test page serving
+`<div id="root"></div>` with no script (a page that loads successfully
+but can never render) and confirmed, via `os_log`, the exact sequence —
+silent reload at 8s, then the real error screen at ~16s after the second
+watchdog — then a screenshot confirming the error screen appeared.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much
