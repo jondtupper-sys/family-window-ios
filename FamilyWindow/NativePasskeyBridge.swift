@@ -11,16 +11,19 @@ import WebKit
 ///   - **Sign-in**: the page posts `{type:'signedOut', auto:true}` on mount (if the
 ///     remembered-passkey flag is on) or `{type:'requestPasskeySignIn'}` (Face ID button) to
 ///     `window.webkit.messageHandlers.fwNative`. Native calls
-///     `window.FamilyWindowNativeResult({ok:false, reason})` on cancel/failure, so the page falls
-///     back to its own form. On success, native just sets the session cookie and reloads — see
+///     `window.FamilyWindowNativeResult({ok:false, auto, code, reason?, detail})` on
+///     cancel/failure, so the page falls back to its own form: `code` is `no_credential` |
+///     `not_associated` | `unknown_credential` | `failed`; `reason` is display-safe plain words and
+///     is omitted for the automatic attempt (which must show nothing); `detail` is the raw NSError,
+///     diagnostics only. Always a discoverable request — no remembered-credential narrowing. On success, native just sets the session cookie and reloads — see
 ///     WebContainerView.Coordinator.applySessionCookie.
 ///   - **Registration** (brief, after a real device report that web-side registration can land a
 ///     passkey somewhere native assertion can't see — see README): the page posts
 ///     `{type:'registerPasskey', csrfToken:'<string>'}` (Profile -> Security's button) — the CSRF
 ///     token the page already holds (`getCsrfToken()` in apps/web/src/lib/api.ts), since native
 ///     has no API-token session of its own at this point, only the WKWebView's session cookie.
-///     Native calls back `window.FamilyWindowNativeRegisterResult({ok:true})` or
-///     `{ok:false, reason})` — a SEPARATE callback from FamilyWindowNativeResult, since that one
+///     Native calls back `window.FamilyWindowNativeRegisterResult({ok:true, credentialId})` or
+///     `{ok:false, code, detail})` (`code` adds `already_registered`) — a SEPARATE callback from FamilyWindowNativeResult, since that one
 ///     is wired to SignIn.tsx's 20s-timeout state machine, not Profile -> Security's.
 ///   - **Photo picker**: the page posts `{type:'pickPhotos', max:N, append:bool}`. Native
 ///     presents PHPickerViewController and calls back

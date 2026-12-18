@@ -12,37 +12,41 @@ final class NativePasskeyAuth: NSObject {
     enum Outcome {
         /// A real session cookie, ready to hand to the WKWebView's cookie store.
         case signedIn(cookieHeader: String)
-        /// The auto (`.preferImmediatelyAvailableCredentials`) case failing — no local passkey,
-        /// cancelled, or a network hiccup. Never shown as an error; the web form appears instead.
-        case notAttempted(reason: String)
-        /// The explicit (button-tap) case failing — still reported back to the page (which
-        /// falls back to its own form via `window.FamilyWindowNativeResult`), but worth a
-        /// visible `os_log` line since a person actually asked for this.
-        case failed(reason: String)
+        /// Didn't sign in. `code` is NativePasskeyErrorReporting's classification
+        /// (`no_credential`, `not_associated`, `unknown_credential`, `failed`) — what the page
+        /// uses to choose friendly words (or, for the automatic attempt, to say nothing at all);
+        /// `reason` is the exact NSError detail, for os_log and the launch diagnostics only.
+        case failed(code: String, reason: String)
     }
 
     private static let log = Logger(subsystem: "uk.co.tuppernet.familywindow", category: "native-passkey")
 
     private var continuation: CheckedContinuation<ASAuthorization, Error>?
     private weak var anchorWindow: UIWindow?
+    /// Held for the whole ceremony: nothing else retains an ASAuthorizationController once
+    /// performRequests() returns, and a released controller never calls its delegate back.
+    private var controller: ASAuthorizationController?
 
-    /// `credentialIdHint`: the native side's own remembered credential id (`KeychainStore`),
-    /// narrowing the platform's chooser the same way the web app's own
-    /// `attemptDirectAutoFaceId` does server-side — set once a ceremony has succeeded here
-    /// before, nil on the very first native attempt (falls back to discoverable/usernameless,
-    /// which still works, just without the chooser-skipping optimisation).
-    func run(auto: Bool, credentialIdHint: String?, anchorWindow: UIWindow) async -> Outcome {
+    /// Always a discoverable ("usernameless") request — no `allowCredentials` narrowing any more.
+    /// ROOT CAUSE of "You don't have any passwords or passkeys saved for this app" (production
+    /// log, 2026-12-18): at 11:03:31 a native sign-in succeeded (login-options -> passkey/login
+    /// 200 -> page reload, which only the native flow does) and this class remembered that
+    /// credential id in the Keychain. Jon then deleted that passkey in Profile -> Security and
+    /// registered a new one — iCloud Keychain replaces a passkey with the same RP + user handle,
+    /// so the old credential no longer exists on the phone. Every later attempt, automatic AND
+    /// the explicit button, sent the dead id as `credentialIdHint`, the server narrowed
+    /// `allowCredentials` to it, and iOS correctly found nothing matching — while the real
+    /// passkey sat in the same keychain. The remembered id also survives deleting the app
+    /// (Keychain items do), so reinstalling never cleared it.
+    func run(auto: Bool, anchorWindow: UIWindow) async -> Outcome {
         self.anchorWindow = anchorWindow
+        LaunchPhaseLog.mark("passkey-signin-start", auto ? "auto" : "manual")
         do {
-            let optionsResponse = try await fetchLoginOptions(credentialIdHint: credentialIdHint)
+            let optionsResponse = try await fetchLoginOptions()
             guard let challenge = Base64URL.decode(optionsResponse.options.challenge) else {
                 throw NativePasskeyError.message("server challenge wasn't valid base64url")
             }
-            let authorization = try await performCeremony(
-                challenge: challenge,
-                allowedCredentialIDs: (optionsResponse.options.allowCredentials ?? []).compactMap { Base64URL.decode($0.id) },
-                auto: auto
-            )
+            let authorization = try await performCeremony(challenge: challenge, auto: auto)
             guard let credential = authorization.credential as? ASAuthorizationPlatformPublicKeyCredentialAssertion else {
                 throw NativePasskeyError.message("unexpected credential type from ASAuthorizationController")
             }
@@ -54,27 +58,18 @@ final class NativePasskeyAuth: NSObject {
                 userHandle: credential.userID
             )
             let cookieHeader = try await submitLogin(flowId: optionsResponse.flowId, response: response)
-            KeychainStore.saveRememberedPasskeyCredentialId(response.id)
+            LaunchPhaseLog.mark("passkey-signin-ok")
             return .signedIn(cookieHeader: cookieHeader)
-        } catch let error as ASAuthorizationError where error.code == .canceled {
-            let detail = NativePasskeyErrorReporting.describe(error)
-            Self.log.error("ceremony cancelled (auto=\(auto, privacy: .public)): \(detail, privacy: .public)")
-            // The auto path's reason is deliberately left as the bare word "cancelled" — brief:
-            // "Never shown as an error", the page just falls back to its form silently. The
-            // button-tap path gets the full domain/code detail instead of just "cancelled": a
-            // real report showed the system sheet reading "You don't have any passwords or
-            // passkeys saved for this app" (no matching iCloud Keychain credential) end in this
-            // exact .canceled branch, indistinguishable from an actual user cancellation unless
-            // the detail comes along too.
-            return auto ? .notAttempted(reason: "cancelled") : .failed(reason: "cancelled: \(detail)")
         } catch {
             let detail = NativePasskeyErrorReporting.describe(error)
-            Self.log.error("ceremony failed (auto=\(auto, privacy: .public)): \(detail, privacy: .public)")
-            return auto ? .notAttempted(reason: detail) : .failed(reason: detail)
+            let code = NativePasskeyErrorReporting.code(for: error)
+            Self.log.error("ceremony failed (auto=\(auto, privacy: .public), code=\(code, privacy: .public)): \(detail, privacy: .public)")
+            LaunchPhaseLog.mark("passkey-signin-failed", "auto=\(auto) code=\(code) \(detail)")
+            return .failed(code: code, reason: detail)
         }
     }
 
-    private func fetchLoginOptions(credentialIdHint: String?) async throws -> PasskeyLoginOptionsResponse {
+    private func fetchLoginOptions() async throws -> PasskeyLoginOptionsResponse {
         var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/auth/passkey/login-options"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -84,31 +79,35 @@ final class NativePasskeyAuth: NSObject {
         // what the resulting clientDataJSON's own `origin` field needs to be for the server's
         // expectedOrigin check in /passkey/login to pass (see that route's own handling below).
         request.setValue(AppConfig.baseURL.absoluteString, forHTTPHeaderField: "Origin")
-        var body: [String: String] = [:]
-        if let credentialIdHint { body["credentialIdHint"] = credentialIdHint }
-        request.httpBody = try JSONEncoder().encode(body)
+        request.httpBody = try JSONEncoder().encode([String: String]())
 
         let (data, response) = try await URLSession.shared.data(for: request)
         try Self.throwIfNotOK(response, data: data)
         return try JSONDecoder().decode(PasskeyLoginOptionsResponse.self, from: data)
     }
 
-    private func performCeremony(challenge: Data, allowedCredentialIDs: [Data], auto: Bool) async throws -> ASAuthorization {
+    private func performCeremony(challenge: Data, auto: Bool) async throws -> ASAuthorization {
+        // The platform provider is not "iCloud Keychain only": on iOS 17+ the same request is
+        // also answered by any enabled third-party passkey provider (Settings -> General ->
+        // AutoFill & Passwords) whose passkeys are registered for this RP — that is what the
+        // sheet's "More from Authenticator…" row is. No allowedCredentials (see run()).
         let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: AppConfig.baseURL.host ?? "family.tuppernet.co.uk")
         let request = provider.createCredentialAssertionRequest(challenge: challenge)
-        if !allowedCredentialIDs.isEmpty {
-            request.allowedCredentials = allowedCredentialIDs.map { ASAuthorizationPlatformPublicKeyCredentialDescriptor(credentialID: $0) }
-        }
+        request.userVerificationPreference = .required
 
         let controller = ASAuthorizationController(authorizationRequests: [request])
         controller.delegate = self
         controller.presentationContextProvider = self
+        self.controller = controller
 
+        defer { self.controller = nil }
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             if auto {
-                // Goes straight to Face ID with no chooser; fails (silently, to the caller) if
-                // there's no immediately-available local passkey. Brief's own wording.
+                // Straight to Face ID when a passkey for this app is on the phone; when there is
+                // none, iOS returns .canceled immediately WITHOUT showing any sheet — the silent
+                // skip the automatic attempt needs (reported to the page as no_credential, which
+                // it never displays).
                 controller.performRequests(options: .preferImmediatelyAvailableCredentials)
             } else {
                 controller.performRequests()
@@ -166,10 +165,6 @@ extension NativePasskeyAuth: ASAuthorizationControllerPresentationContextProvidi
     func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
         anchorWindow ?? UIWindow()
     }
-}
-
-enum NativePasskeyError: Error {
-    case message(String)
 }
 
 /// `JSONEncoder` needs a single concrete `Encodable` type for a heterogeneous dictionary

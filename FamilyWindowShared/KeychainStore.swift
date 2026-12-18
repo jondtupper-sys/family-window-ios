@@ -80,6 +80,13 @@ enum KeychainStore {
         SecItemAdd(query as CFDictionary, nil)
     }
 
+    /// Native sign-in no longer narrows to a remembered credential (NativePasskeyAuth.run explains
+    /// the stale-id bug); called once per launch so the dead item left by earlier builds — which
+    /// survives deleting the app — is gone.
+    static func clearRememberedPasskeyCredentialId() {
+        SecItemDelete(baseQuery(account: passkeyCredentialIdAccount) as CFDictionary)
+    }
+
     static func loadRememberedPasskeyCredentialId() -> String? {
         var query = baseQuery(account: passkeyCredentialIdAccount)
         query[kSecReturnData as String] = true

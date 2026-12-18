@@ -15,17 +15,22 @@ import UIKit
 @MainActor
 final class NativePasskeyRegistration: NSObject {
     enum Outcome {
-        case registered
-        case failed(reason: String)
+        case registered(credentialId: String)
+        /// `code`: NativePasskeyErrorReporting.code(for:) — e.g. `already_registered` when iOS
+        /// refuses a duplicate because this phone already holds one of the account's passkeys.
+        case failed(code: String, reason: String)
     }
 
     private static let log = Logger(subsystem: "uk.co.tuppernet.familywindow", category: "native-passkey-register")
 
     private var continuation: CheckedContinuation<ASAuthorization, Error>?
     private weak var anchorWindow: UIWindow?
+    /// Held for the whole ceremony — see NativePasskeyAuth.controller.
+    private var controller: ASAuthorizationController?
 
     func run(cookieHeader: String, csrfToken: String, deviceName: String, anchorWindow: UIWindow) async -> Outcome {
         self.anchorWindow = anchorWindow
+        LaunchPhaseLog.mark("passkey-register-start")
         do {
             let optionsResponse = try await fetchRegisterOptions(cookieHeader: cookieHeader, csrfToken: csrfToken)
             let options = optionsResponse.options
@@ -54,12 +59,17 @@ final class NativePasskeyRegistration: NSObject {
                 attestationObject: attestationObject
             )
             try await submitRegisterVerify(cookieHeader: cookieHeader, csrfToken: csrfToken, response: response, deviceName: deviceName)
-            KeychainStore.saveRememberedPasskeyCredentialId(response.id)
-            return .registered
+            // Deliberately NOT remembered in the Keychain any more — a remembered id that outlives
+            // its passkey is what broke native sign-in (see NativePasskeyAuth.run). Handed to the
+            // page instead, which keeps its own per-device flag (passkeyDevice.ts).
+            LaunchPhaseLog.mark("passkey-register-ok")
+            return .registered(credentialId: response.id)
         } catch {
             let detail = NativePasskeyErrorReporting.describe(error)
-            Self.log.error("registration failed: \(detail, privacy: .public)")
-            return .failed(reason: detail)
+            let code = NativePasskeyErrorReporting.code(for: error)
+            Self.log.error("registration failed (code=\(code, privacy: .public)): \(detail, privacy: .public)")
+            LaunchPhaseLog.mark("passkey-register-failed", "code=\(code) \(detail)")
+            return .failed(code: code, reason: detail)
         }
     }
 
@@ -90,7 +100,9 @@ final class NativePasskeyRegistration: NSObject {
         let controller = ASAuthorizationController(authorizationRequests: [request])
         controller.delegate = self
         controller.presentationContextProvider = self
+        self.controller = controller
 
+        defer { self.controller = nil }
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             // No preferImmediatelyAvailableCredentials here — that option only applies to

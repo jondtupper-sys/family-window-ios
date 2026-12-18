@@ -33,16 +33,33 @@ enum WebDiagnostics {
             origError.apply(console, arguments);
           };
           send('diagnostics-script-loaded', document.readyState);
+          // Boot milestones for the launch diagnostics upload: how far a stuck first launch got.
+          document.addEventListener('DOMContentLoaded', function () { send('phase', 'dom-content-loaded'); });
+          window.addEventListener('load', function () { send('phase', 'window-load'); });
         })();
         """
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
     }()
 
+    /// Everything the page reports also goes into LaunchPhaseLog, so it reaches the server in the
+    /// launch diagnostics upload: `phase` (boot milestones posted by apps/web's
+    /// markNativeBootPhase and the script above), `app-rendered`, and every JS error.
+    @MainActor
     static func handle(message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
         let kind = body["kind"] as? String ?? "unknown"
         let detail = body["detail"] as? String ?? ""
-        log.error("JS \(kind, privacy: .public): \(detail, privacy: .public)")
+        switch kind {
+        case "phase":
+            LaunchPhaseLog.mark("js:\(detail)")
+        case "app-rendered", "native-bridge-loaded":
+            break // marked by the Coordinator / not interesting in the timeline
+        case "diagnostics-script-loaded":
+            LaunchPhaseLog.mark("js:document-start", "readyState=\(detail)")
+        default:
+            LaunchPhaseLog.mark("js-\(kind)", detail)
+            log.error("JS \(kind, privacy: .public): \(detail, privacy: .public)")
+        }
     }
 
     /// `didFinish` (WKNavigationDelegate) only means WebKit's own definition of "the main frame
@@ -62,7 +79,11 @@ enum WebDiagnostics {
           var timer = setInterval(function () {
             attempts++;
             var root = document.querySelector('#root');
-            if (root && root.children && root.children.length > 0) {
+            // A real screen, not apps/web's own "Loading…" placeholder (App.tsx marks that with
+            // data-fw-boot) — found by reading App.tsx: that placeholder is a child of #root, so
+            // the old children-only check called the app "rendered" before /me had even answered,
+            // and the splash lifted onto a blank brown page.
+            if (root && root.children && root.children.length > 0 && !root.querySelector('[data-fw-boot]')) {
               clearInterval(timer);
               try {
                 window.webkit.messageHandlers.fwDiagnostics.postMessage({ kind: 'app-rendered', detail: 'children=' + root.children.length });

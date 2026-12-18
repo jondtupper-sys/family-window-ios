@@ -17,61 +17,35 @@ struct WebContainerView: UIViewRepresentable {
         Coordinator(signInBridge: signInBridge, onPageReady: onPageReady, onLoadFailure: onLoadFailure)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
-        LaunchPhaseLog.mark("webview-creation-started")
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        configuration.allowsInlineMediaPlayback = true
-        configuration.userContentController.add(context.coordinator, name: "fwDiagnostics")
-        configuration.userContentController.addUserScript(WebDiagnostics.forwardingScript)
-        configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
-        configuration.userContentController.add(context.coordinator, name: "fwNative")
-        configuration.userContentController.addUserScript(NativePasskeyBridge.bridgeScript)
-        configuration.setURLSchemeHandler(NativeFileSchemeHandler.shared, forURLScheme: NativeFileSchemeHandler.scheme)
-
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        // Brief's own suspicion while chasing "sits on the brown background for ages": whatever
-        // the WKWebView itself paints before the page's own CSS has loaded (its default
-        // background is white, not the page's eventual dark first-paint colour) should never be
-        // the thing a person actually sees — SplashOverlayView is meant to cover it entirely.
-        // Matching the webview's own idle background to the same terracotta as the splash/launch
-        // screen is a cheap, independent second layer of defence: even in a transient
-        // UIKit/SwiftUI compositing frame where this view's layer briefly shows through the
-        // overlay above it (the splash's ZStack ordering can't guarantee zero such frames on a
-        // real device the way it does in the simulator), what shows is the same brand colour as
-        // the splash, not a jarring, unrelated one.
-        webView.backgroundColor = UIColor(named: "LaunchBackground")
-        webView.scrollView.backgroundColor = UIColor(named: "LaunchBackground")
-        webView.allowsBackForwardNavigationGestures = true
-        webView.scrollView.contentInsetAdjustmentBehavior = .automatic // honour safe areas, unlike a full-bleed kiosk app
-        // Lets Safari's Web Inspector attach to this exact WKWebView (Develop menu, on a Mac on
-        // the same network/cable) — how the real console/JS errors behind a stuck load actually
-        // get read, alongside the os_log forwarding below. iOS 16.4+ only; harmless no-op before.
-        if #available(iOS 16.4, *) {
-            webView.isInspectable = true
-        }
-
-        let refreshControl = UIRefreshControl()
-        refreshControl.addTarget(context.coordinator, action: #selector(Coordinator.handleRefresh(_:)), for: .valueChanged)
-        webView.scrollView.refreshControl = refreshControl
-        context.coordinator.webView = webView
-
-        configuration.websiteDataStore.httpCookieStore.add(context.coordinator)
-
-        LaunchPhaseLog.mark("webview-created")
-        context.coordinator.startLoad()
-        return webView
+    /// Returns a plain host view rather than the WKWebView itself, so the Coordinator can swap in
+    /// a brand-new WKWebView instance as the last automatic recovery step (brief: "a new WKWebView
+    /// instance if needed ... Jon must never need to kill the app") without SwiftUI's involvement.
+    func makeUIView(context: Context) -> WebViewHost {
+        let host = WebViewHost()
+        host.backgroundColor = WebViewHost.pageFirstPaint
+        let coordinator = context.coordinator
+        coordinator.host = host
+        host.onFirstWindow = { [weak coordinator] in coordinator?.hostDidEnterWindow() }
+        coordinator.installFreshWebView(reason: "initial")
+        coordinator.startLoad()
+        return host
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+    func updateUIView(_ uiView: WebViewHost, context: Context) {
         guard context.coordinator.lastReloadTrigger != reloadTrigger else { return }
         context.coordinator.lastReloadTrigger = reloadTrigger
+        // "Try again" on the error screen: always a brand-new web view, never the one that failed.
+        context.coordinator.installFreshWebView(reason: "try-again")
         context.coordinator.startLoad()
+    }
+
+    static func dismantleUIView(_ uiView: WebViewHost, coordinator: Coordinator) {
+        coordinator.tearDownWebView()
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver, WKScriptMessageHandler {
         weak var webView: WKWebView?
+        weak var host: WebViewHost?
         let signInBridge: SignInBridge
         let onPageReady: () -> Void
         let onLoadFailure: () -> Void
@@ -79,16 +53,25 @@ struct WebContainerView: UIViewRepresentable {
 
         private var watchdog: DispatchWorkItem?
         /// Guards onPageReady/onLoadFailure so exactly one of them fires per `startLoad()` —
-        /// whichever happens first among the "app-rendered" JS signal, didFail
-        /// (ProvisionalNavigation), and the watchdog timing out for the second time.
+        /// whichever happens first among the "app-rendered" JS signal, a non-recoverable didFail,
+        /// and the watchdog's last step.
         private var settled = false
-        /// Confirmed live (first-cold-launch-after-install report, fixed by closing and
-        /// reopening): didFinish can fire — and did, on a real device — while the JS app
-        /// underneath never actually paints, consistent with the WebContent process's first-ever
-        /// spin-up being slow. One silent reload is given the benefit of the doubt before the
-        /// real error screen appears; this flag tracks whether that's already happened for the
-        /// current `startLoad()`.
-        private var hasReloadedOnce = false
+        private var hasRenderedOnce = false
+        /// How far automatic recovery has got for the current `startLoad()` (brief: "if there's no
+        /// render signal by ~6s, do a hard reload (a new WKWebView instance if needed, or
+        /// reloadFromOrigin). Jon must never need to kill the app"):
+        ///   0 -> nothing yet; at ~6s with no render: reloadFromOrigin (or a fresh load if nothing
+        ///        ever committed — reload() is a silent no-op then);
+        ///   1 -> at ~12s: throw the WKWebView away and load in a brand-new instance — the
+        ///        in-process equivalent of what killing and reopening the app does;
+        ///   2 -> at ~20s: only now the "Couldn't reach Family Window" screen.
+        private var recoveryStep = 0
+        private var pendingLoadUntilWindow = false
+        private var loadAttempt = 0
+
+        static let firstWatchdogSeconds: TimeInterval = 6
+        static let secondWatchdogSeconds: TimeInterval = 6
+        static let finalWatchdogSeconds: TimeInterval = 8
 
         init(signInBridge: SignInBridge, onPageReady: @escaping () -> Void, onLoadFailure: @escaping () -> Void) {
             self.signInBridge = signInBridge
@@ -115,39 +98,136 @@ struct WebContainerView: UIViewRepresentable {
             webView?.load(URLRequest(url: url))
         }
 
-        /// (Re)starts loading the production URL and arms the render watchdog. "Ready" is no
-        /// longer didFinish (WebKit's own "the main frame finished loading", which can be true
-        /// with nothing actually painted) — it's the "app-rendered" message from
-        /// WebDiagnostics.renderDetectionScript, which polls for real DOM content.
+        // MARK: - Web view lifecycle
+
+        /// Builds a brand-new WKWebView (own configuration and user content controller) and puts
+        /// it in the host, replacing any previous one.
+        func installFreshWebView(reason: String) {
+            tearDownWebView()
+            LaunchPhaseLog.mark("webview-creation-started", reason)
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = .default()
+            configuration.allowsInlineMediaPlayback = true
+            let handler = WeakScriptMessageHandler(self)
+            configuration.userContentController.add(handler, name: "fwDiagnostics")
+            configuration.userContentController.addUserScript(WebDiagnostics.forwardingScript)
+            configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
+            configuration.userContentController.add(handler, name: "fwNative")
+            configuration.userContentController.addUserScript(NativePasskeyBridge.bridgeScript)
+            configuration.setURLSchemeHandler(NativeFileSchemeHandler.shared, forURLScheme: NativeFileSchemeHandler.scheme)
+
+            let webView = WKWebView(frame: host?.bounds ?? .zero, configuration: configuration)
+            webView.navigationDelegate = self
+            // The page's own first-paint colour (apps/web/index.html's inline style), not the
+            // splash terracotta: Jon's screenshot showed a terracotta band across the bottom ~4%
+            // of the sign-in page — this WKWebView's own background showing through the bottom
+            // safe-area content inset (34pt of an 852pt screen = 4.0%). The splash covers loading
+            // anyway; nothing here should ever be a colour the page itself doesn't use.
+            webView.backgroundColor = WebViewHost.pageFirstPaint
+            webView.scrollView.backgroundColor = WebViewHost.pageFirstPaint
+            webView.allowsBackForwardNavigationGestures = true
+            // .never, not .automatic: the page is a full-bleed PWA (viewport-fit=cover) that pads
+            // itself with env(safe-area-inset-*) everywhere (apps/web/src/styles.css). .automatic
+            // added a second, native bottom inset under it — the empty band in that screenshot.
+            webView.scrollView.contentInsetAdjustmentBehavior = .never
+            // Lets Safari's Web Inspector attach to this exact WKWebView (Develop menu).
+            if #available(iOS 16.4, *) {
+                webView.isInspectable = true
+            }
+
+            let refreshControl = UIRefreshControl()
+            refreshControl.addTarget(self, action: #selector(handleRefresh(_:)), for: .valueChanged)
+            webView.scrollView.refreshControl = refreshControl
+
+            configuration.websiteDataStore.httpCookieStore.add(self)
+            host?.embed(webView)
+            self.webView = webView
+            LaunchPhaseLog.mark("webview-created", host?.window == nil ? "not-in-window-yet" : "in-window")
+        }
+
+        func tearDownWebView() {
+            guard let old = webView else { return }
+            old.stopLoading()
+            old.navigationDelegate = nil
+            old.configuration.userContentController.removeAllScriptMessageHandlers()
+            old.configuration.websiteDataStore.httpCookieStore.remove(self)
+            old.removeFromSuperview()
+            webView = nil
+        }
+
+        func hostDidEnterWindow() {
+            LaunchPhaseLog.mark("host-in-window")
+            guard pendingLoadUntilWindow else { return }
+            pendingLoadUntilWindow = false
+            performLoad(cachePolicy: .useProtocolCachePolicy)
+        }
+
+        /// (Re)starts loading the production URL and arms the render watchdog. "Ready" is not
+        /// didFinish (WebKit's own "the main frame finished loading", which can be true with
+        /// nothing actually painted) — it's the "app-rendered" message from
+        /// WebDiagnostics.renderDetectionScript, which waits for a real screen.
         func startLoad() {
             settled = false
-            hasReloadedOnce = false
-            LaunchPhaseLog.mark("load-started")
-            armWatchdog()
-            webView?.load(URLRequest(url: AppConfig.baseURL))
+            recoveryStep = 0
+            armWatchdog(after: Self.firstWatchdogSeconds)
+            if host?.window == nil {
+                // First launch: wait for the host to be in the window (didMoveToWindow), with a
+                // short backstop so a missed callback can never mean "never loads".
+                pendingLoadUntilWindow = true
+                LaunchPhaseLog.mark("load-deferred-until-window")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.pendingLoadUntilWindow else { return }
+                    self.pendingLoadUntilWindow = false
+                    LaunchPhaseLog.mark("load-started-without-window")
+                    self.performLoad(cachePolicy: .useProtocolCachePolicy)
+                }
+                return
+            }
+            performLoad(cachePolicy: .useProtocolCachePolicy)
         }
 
-        /// ~8s: brief — "If it hasn't rendered within ~8s, reload the web view automatically
-        /// once (silently), and only then show the error screen with Try again."
-        private func armWatchdog() {
+        private func performLoad(cachePolicy: URLRequest.CachePolicy) {
+            loadAttempt += 1
+            LaunchPhaseLog.mark("load-started", "attempt=\(loadAttempt) step=\(recoveryStep)")
+            webView?.load(URLRequest(url: AppConfig.baseURL, cachePolicy: cachePolicy, timeoutInterval: 15))
+        }
+
+        private func armWatchdog(after seconds: TimeInterval) {
             watchdog?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                self?.handleWatchdogTimeout()
+                self?.advanceRecovery(trigger: "watchdog")
             }
             watchdog = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
         }
 
-        private func handleWatchdogTimeout() {
+        /// One step further along the recovery ladder (see `recoveryStep`). Called by the
+        /// watchdog, and early by a recoverable navigation failure or a content-process crash.
+        private func advanceRecovery(trigger: String) {
             guard !settled else { return }
-            if !hasReloadedOnce {
-                hasReloadedOnce = true
-                LaunchPhaseLog.mark("watchdog-timeout-silent-reload")
-                WebDiagnostics.log.error("app not rendered within 8s — reloading silently once")
-                webView?.reload()
-                armWatchdog() // the reload gets its own fresh 8s window before giving up for real
-            } else {
-                fail(reason: "app still not rendered after one silent reload")
+            switch recoveryStep {
+            case 0:
+                recoveryStep = 1
+                LaunchPhaseLog.mark("recovery-reload-from-origin", trigger)
+                WebDiagnostics.log.error("app not rendered (\(trigger, privacy: .public)) — reloadFromOrigin")
+                LaunchDiagnosticsUploader.send(reason: "recovery-reload")
+                if let webView, webView.url != nil {
+                    webView.reloadFromOrigin()
+                } else {
+                    // Nothing ever committed: reload()/reloadFromOrigin() would silently do nothing.
+                    performLoad(cachePolicy: .reloadIgnoringLocalCacheData)
+                }
+                armWatchdog(after: Self.secondWatchdogSeconds)
+            case 1:
+                recoveryStep = 2
+                LaunchPhaseLog.mark("recovery-fresh-webview", trigger)
+                WebDiagnostics.log.error("app still not rendered (\(trigger, privacy: .public)) — brand-new WKWebView")
+                LaunchDiagnosticsUploader.send(reason: "recovery-fresh-webview")
+                installFreshWebView(reason: "recovery")
+                performLoad(cachePolicy: .reloadIgnoringLocalCacheData)
+                armWatchdog(after: Self.finalWatchdogSeconds)
+            default:
+                fail(reason: "app still not rendered after reloadFromOrigin and a fresh web view (\(trigger))")
             }
         }
 
@@ -155,15 +235,18 @@ struct WebContainerView: UIViewRepresentable {
             guard !settled else { return }
             settled = true
             watchdog?.cancel()
+            LaunchPhaseLog.mark("load-failed-error-screen", reason)
             WebDiagnostics.log.error("\(reason, privacy: .public)")
+            LaunchDiagnosticsUploader.send(reason: "error-screen")
             onLoadFailure()
         }
 
-        private func markRendered() {
+        private func markRendered(detail: String) {
             guard !settled else { return }
             settled = true
+            hasRenderedOnce = true
             watchdog?.cancel()
-            LaunchPhaseLog.mark("app-rendered")
+            LaunchPhaseLog.mark("app-rendered", detail)
             onPageReady()
         }
 
@@ -176,7 +259,7 @@ struct WebContainerView: UIViewRepresentable {
             case "fwDiagnostics":
                 WebDiagnostics.handle(message: message)
                 if let body = message.body as? [String: Any], body["kind"] as? String == "app-rendered" {
-                    markRendered()
+                    markRendered(detail: body["detail"] as? String ?? "")
                 }
             case "fwNative":
                 handleNativeMessage(message)
@@ -231,7 +314,7 @@ struct WebContainerView: UIViewRepresentable {
             case "registerPasskey":
                 guard let csrfToken = body["csrfToken"] as? String, !csrfToken.isEmpty else {
                     WebDiagnostics.log.error("registerPasskey message had no csrfToken")
-                    Task { [weak self] in await self?.reportNativeRegisterResult(ok: false, reason: "no csrfToken") }
+                    Task { [weak self] in await self?.reportNativeRegisterResult(ok: false, code: "failed", reason: "no csrfToken") }
                     return
                 }
                 passkeyTask = Task { [weak self] in
@@ -315,20 +398,18 @@ struct WebContainerView: UIViewRepresentable {
         private func runNativePasskey(auto: Bool) async {
             guard let window = webView?.window else {
                 WebDiagnostics.log.error("no window to anchor the passkey ceremony to")
-                if !auto { await reportNativeResult(ok: false, reason: "no window") }
+                await reportNativeResult(ok: false, auto: auto, code: "failed", reason: "no window")
                 return
             }
-            let credentialIdHint = KeychainStore.loadRememberedPasskeyCredentialId()
             let auth = NativePasskeyAuth()
-            let outcome = await auth.run(auto: auto, credentialIdHint: credentialIdHint, anchorWindow: window)
+            let outcome = await auth.run(auto: auto, anchorWindow: window)
             switch outcome {
             case .signedIn(let cookieHeader):
                 await applySessionCookie(cookieHeader)
-            case .notAttempted(let reason), .failed(let reason):
-                // On cancel or failure: tell the page, so it shows the normal sign-in form —
-                // brief's own wording, same handling for both outcomes from the page's point of
-                // view (only the os_log detail differs, already logged inside NativePasskeyAuth).
-                await reportNativeResult(ok: false, reason: reason)
+            case .failed(let code, let reason):
+                // The page decides what (if anything) to show from `code` + `auto` — never the raw
+                // reason; the automatic attempt shows nothing at all (brief).
+                await reportNativeResult(ok: false, auto: auto, code: code, reason: reason)
             }
         }
 
@@ -340,12 +421,12 @@ struct WebContainerView: UIViewRepresentable {
         private func runNativePasskeyRegistration(csrfToken: String) async {
             guard let webView, let window = webView.window else {
                 WebDiagnostics.log.error("no window to anchor the passkey registration ceremony to")
-                await reportNativeRegisterResult(ok: false, reason: "no window")
+                await reportNativeRegisterResult(ok: false, code: "failed", reason: "no window")
                 return
             }
             guard let cookieHeader = await currentSessionCookieHeader(webView: webView) else {
                 WebDiagnostics.log.error("registerPasskey — no fw_session cookie in the webview's cookie store")
-                await reportNativeRegisterResult(ok: false, reason: "not signed in")
+                await reportNativeRegisterResult(ok: false, code: "failed", reason: "not signed in")
                 return
             }
             let registration = NativePasskeyRegistration()
@@ -353,10 +434,10 @@ struct WebContainerView: UIViewRepresentable {
                 cookieHeader: cookieHeader, csrfToken: csrfToken, deviceName: UIDevice.current.name, anchorWindow: window
             )
             switch outcome {
-            case .registered:
-                await reportNativeRegisterResult(ok: true, reason: nil)
-            case .failed(let reason):
-                await reportNativeRegisterResult(ok: false, reason: reason)
+            case .registered(let credentialId):
+                await reportNativeRegisterResult(ok: true, code: nil, reason: nil, credentialId: credentialId)
+            case .failed(let code, let reason):
+                await reportNativeRegisterResult(ok: false, code: code, reason: reason)
             }
         }
 
@@ -368,9 +449,11 @@ struct WebContainerView: UIViewRepresentable {
             return "\(sessionCookie.name)=\(sessionCookie.value)"
         }
 
-        private func reportNativeRegisterResult(ok: Bool, reason: String?) async {
+        private func reportNativeRegisterResult(ok: Bool, code: String?, reason: String?, credentialId: String? = nil) async {
             var payload: [String: Any] = ["ok": ok]
-            if let reason { payload["reason"] = reason }
+            if let code { payload["code"] = code }
+            if let reason { payload["detail"] = reason }
+            if let credentialId { payload["credentialId"] = credentialId }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let json = String(data: data, encoding: .utf8)
             else { return }
@@ -403,9 +486,27 @@ struct WebContainerView: UIViewRepresentable {
             NativePushNotifications.requestPermissionAfterSignIn()
         }
 
-        private func reportNativeResult(ok: Bool, reason: String?) async {
-            var payload: [String: Any] = ["ok": ok]
-            if let reason { payload["reason"] = reason }
+        /// `reason` is what the page may show as-is — deliberately never the raw NSError: absent
+        /// for the automatic attempt (shows nothing) and plain words for a tap, so even the web
+        /// build deployed before this change (which displays `reason` verbatim) shows the right
+        /// thing. Newer web builds choose their own words from `code`; the raw NSError travels
+        /// separately as `detail`, for diagnostics only.
+        static func friendlySignInFailure(code: String?) -> String {
+            switch code {
+            case "unknown_credential":
+                return "This Face ID isn't linked to your account any more. Sign in with your password, then set Face ID up again in Profile → Security."
+            case "failed":
+                return "Face ID sign-in didn't work just now. Please sign in with your password."
+            default: // no_credential, not_associated
+                return "Face ID isn't set up on this phone yet — sign in with your password, then set it up in Profile → Security."
+            }
+        }
+
+        private func reportNativeResult(ok: Bool, auto: Bool, code: String?, reason: String?) async {
+            var payload: [String: Any] = ["ok": ok, "auto": auto]
+            if let code { payload["code"] = code }
+            if let reason { payload["detail"] = reason }
+            if !ok, !auto { payload["reason"] = Self.friendlySignInFailure(code: code) }
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let json = String(data: data, encoding: .utf8)
             else { return }
@@ -430,24 +531,99 @@ struct WebContainerView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             webView.scrollView.refreshControl?.endRefreshing()
-            fail(reason: "didFail: \(error.localizedDescription)")
+            handleNavigationError(error, phase: "didFail")
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            fail(reason: "didFailProvisionalNavigation: \(error.localizedDescription)")
+            webView.scrollView.refreshControl?.endRefreshing()
+            handleNavigationError(error, phase: "didFailProvisionalNavigation")
+        }
+
+        /// A superseded navigation (our own reloadFromOrigin, pull-to-refresh, a push tap) reports
+        /// NSURLErrorCancelled / WebKit 102 for the *old* navigation — not a failure, and before
+        /// this it went straight to the error screen. Being offline is shown at once; anything else
+        /// before the first render (a connection dropped, timed out, TLS hiccup on a cold network
+        /// path) climbs the same automatic recovery ladder as the watchdog first.
+        private func handleNavigationError(_ error: Error, phase: String) {
+            let nsError = error as NSError
+            let detail = "\(nsError.domain) code=\(nsError.code): \(nsError.localizedDescription)"
+            LaunchPhaseLog.mark("nav-error-\(phase)", detail)
+            if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return }
+            if nsError.domain == "WebKitErrorDomain", nsError.code == 102 { return }
+            guard !hasRenderedOnce else {
+                // Mid-session (e.g. pull-to-refresh offline): the page already on screen stays.
+                WebDiagnostics.log.error("\(phase, privacy: .public) after first render: \(detail, privacy: .public)")
+                return
+            }
+            let offline = nsError.domain == NSURLErrorDomain
+                && [NSURLErrorNotConnectedToInternet, NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff].contains(nsError.code)
+            if offline || recoveryStep >= 2 {
+                fail(reason: "\(phase): \(detail)")
+            } else {
+                advanceRecovery(trigger: "\(phase) \(nsError.code)")
+            }
         }
 
         /// WebKit's content process (where the actual page runs) can be killed independently of
-        /// the app itself — e.g. a memory-pressure jetsam — leaving the WKWebView alive but
-        /// showing nothing, forever, with no further delegate callback unless this one reloads
-        /// it. Brief: "reload on content-process termination".
+        /// the app itself — leaving the WKWebView alive but showing nothing, forever, unless this
+        /// reloads it. Production evidence (2026-12-18 12:11:39, Jon's first launch after
+        /// install): the first `GET /` was never followed by the page's own `/api/v1/me`, then a
+        /// second fresh `GET /` 1.8s later loaded normally — exactly this path's signature.
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            WebDiagnostics.log.error("webContentProcessDidTerminate — reloading")
-            startLoad()
+            LaunchPhaseLog.mark("content-process-terminated", hasRenderedOnce ? "after-render" : "before-render")
+            WebDiagnostics.log.error("webContentProcessDidTerminate — recovering")
+            LaunchDiagnosticsUploader.send(reason: "content-process-terminated")
+            if hasRenderedOnce {
+                startLoad()
+            } else {
+                // Before the first render, go straight to a brand-new web view.
+                if recoveryStep == 0 { recoveryStep = 1 }
+                advanceRecovery(trigger: "content-process-terminated")
+            }
         }
 
         func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
             Task { @MainActor in signInBridge.cookieStoreDidChange(cookieStore) }
         }
+    }
+}
+
+/// Holds whichever WKWebView is current, full-size, and reports the first moment it is actually
+/// in a window. The first load waits for that (brief: "the WKWebView added before the window is
+/// key") — WebKit treats a web view outside any window as hidden and may throttle or skip its
+/// first paint; makeUIView runs before SwiftUI has put this view in the window at all.
+final class WebViewHost: UIView {
+    /// Exactly apps/web/index.html's inline anti-flash background: #faf6ef light, #201a14 dark.
+    static let pageFirstPaint = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0x20 / 255, green: 0x1A / 255, blue: 0x14 / 255, alpha: 1)
+            : UIColor(red: 0xFA / 255, green: 0xF6 / 255, blue: 0xEF / 255, alpha: 1)
+    }
+
+    var onFirstWindow: (() -> Void)?
+    private var reportedWindow = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, !reportedWindow else { return }
+        reportedWindow = true
+        onFirstWindow?()
+    }
+
+    func embed(_ webView: WKWebView) {
+        subviews.forEach { $0.removeFromSuperview() }
+        webView.frame = bounds
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(webView)
+    }
+}
+
+/// WKUserContentController retains its message handlers strongly; this breaks the
+/// controller -> Coordinator cycle so a replaced WKWebView (and its controller) can deallocate.
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
     }
 }

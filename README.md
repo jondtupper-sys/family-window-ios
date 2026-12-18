@@ -794,6 +794,98 @@ screen"):
   reproduce a real device's first-ever cold-launch network/WebContent
   timing from here.
 
+## Face ID "no passkeys saved" + first-launch brown screen, with real-device diagnostics (2026-12-18)
+
+### Face ID: root cause found in the production log
+
+Jon's sheet read "You don't have any passwords or passkeys saved for this app", then on a later
+build the page showed `cancelled: …AuthorizationError code=1001`. Production evidence
+(`journalctl -u fw-api`, read-only):
+
+- 11:03:31Z: `GET /` -> `/me` 401 -> `login-options` -> `passkey/login` **200** -> `GET /` again.
+  That trailing page reload is only done by the *native* flow (`applySessionCookie`), so native
+  Face ID sign-in **worked** then — association, entitlement and AASA were all fine — and
+  `NativePasskeyAuth` saved that credential id in the Keychain as a "hint".
+- 11:03:49Z onward: Jon deleted that passkey in Profile -> Security and registered new ones
+  (most recently `register-verify` 201 at 12:12:23Z). iCloud Keychain replaces a passkey with the
+  same RP + user handle, so the old credential no longer existed on the phone.
+- 12:12:28–35Z: three `login-options`, **zero** `passkey/login`. Every native attempt — automatic
+  and the explicit button — sent the dead id as `credentialIdHint`; the server narrowed
+  `allowCredentials` to it; iOS correctly found nothing matching. Keychain items survive deleting
+  the app, so reinstalling never cleared it.
+
+**Fix**: native sign-in is always discoverable (no `allowCredentials`, no hint), the stale
+Keychain item is deleted on launch (off the main thread), and registration no longer remembers
+ids natively. Also: the `ASAuthorizationController` is retained for the whole ceremony, and
+`userVerificationPreference = .required` matches the server.
+
+**Ruled out with evidence**: the Debug build missing the entitlement (`codesign -d --entitlements`
+on Jon's own 12:11:06 Xcode device build shows `webcredentials:family.tuppernet.co.uk` and
+`6R76F5N4M8.uk.co.tuppernet.familywindow`); association not validated (the 11:03 native success
+needs it; an unassociated app gets `1004 … is not associated with domain`, as the Simulator shows
+against 127.0.0.1). `?mode=developer` was deliberately **not** added: that entry is only honoured
+with Settings -> Developer -> Associated Domains Development switched on, so adding it would
+break a build that currently works.
+
+**Third-party providers (Microsoft Authenticator)**: on iOS 17+ `ASAuthorizationPlatformPublicKeyCredentialProvider`
+is answered by iCloud Keychain *and* any enabled third-party passkey provider for the RP — the
+sheet's "More from Authenticator…" row is exactly that. Nothing more is needed in the request.
+`ASAuthorizationPasswordProvider` was not added: Jon's account is an admin (TOTP required), so a
+native saved-password sign-in would need its own TOTP step, and on the automatic attempt it could
+pop a password sheet on every signed-out open.
+
+**UX**: native now reports `{ok:false, auto, code, reason?, detail}` (see NativePasskeyBridge.swift).
+The automatic attempt never shows anything; an explicit tap shows "Face ID isn't set up on this
+phone yet — sign in with your password, then set it up in Profile → Security" (or a matching line
+for an unlinked passkey / network failure). Profile -> Security now posts `registerPasskey` in the
+app (apps/web), so new passkeys are created natively.
+
+### First-launch brown screen
+
+**Found by reading apps/web/src/App.tsx**: while `GET /me` is pending the app renders
+`<div><p class="muted">Loading…</p></div>` — a child of `#root`. The render detection counted any
+child as "rendered", so the splash lifted at ~1.2s onto that near-invisible placeholder on the
+brown `#201a14` first paint, and the watchdog stood down. Any stall from there was a brown
+screen with no recovery. Fixed on both sides: the placeholder is marked `data-fw-boot`, which the
+detection ignores; `/me` has an 8s timeout + one retry (falls back to the sign-in form).
+
+**Production evidence of a first-launch failure** (12:11:39Z, Jon's first launch after the
+12:11:06 install): `GET /` with no following `/api/v1/me`, then a second fresh `GET /` 1.8s
+later that loaded normally — the first page died after its HTML arrived, before its JS ran. Why
+is still a **hypothesis** (content-process termination fits best); the diagnostics below record
+it next time.
+
+**The terracotta band** at the bottom of the sign-in page was the WKWebView's own (terracotta)
+background in the bottom safe-area content inset (34pt of 852pt = 4.0%), not the splash sitting
+offset. Fixed with `contentInsetAdjustmentBehavior = .never` (the page pads with
+`env(safe-area-inset-*)` itself) and the page's own first-paint colour as the web view background.
+
+**Also changed**: the first load waits until the web view is actually in a window
+(`WebViewHost.didMoveToWindow`, 1s backstop); a superseded navigation (`NSURLErrorCancelled`,
+WebKit 102) no longer shows the error screen; navigation errors before the first render climb the
+recovery ladder instead of failing at once (offline still fails at once); the service worker is
+never registered inside the app; long-press-for-timings is only on the splash/error screen (it
+swallowed long-presses on the page).
+
+**Automatic recovery** (WebContainerView.Coordinator.advanceRecovery): no real screen by ~6s ->
+`reloadFromOrigin` (or a fresh load if nothing committed); ~12s -> a brand-new WKWebView; ~20s ->
+the error screen. The splash (max 25s) covers all of it. Verified in the Simulator against a page
+that loads but never renders: 6446ms reloadFromOrigin, 12753ms fresh web view, ~20s error screen.
+
+### Real-device launch diagnostics
+
+`LaunchDiagnosticsUploader` POSTs LaunchPhaseLog's ring buffer to `POST /api/v1/app-diagnostics`
+(unauthenticated, IP rate-limited, 16KB cap, nothing stored) ~20s after every cold launch and at
+every recovery step / content-process termination / error screen. It holds phase names, timings,
+NSError domains/codes, the page's boot milestones (`js:bundle-executed`, `js:me-request`,
+`js:me-ok`/`js:me-failed …`, DOMContentLoaded, load) and JS errors. Read them with:
+
+```
+ssh root@192.168.111.232 'journalctl -u fw-api -o cat | grep fw-app-diag'
+```
+
+Each line carries `launchId`, `reason`, `firstLaunchAfterInstall`, `model`, `os` and `entries`.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

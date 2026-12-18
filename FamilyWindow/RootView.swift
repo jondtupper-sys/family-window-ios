@@ -32,7 +32,10 @@ struct RootView: View {
     /// worst case (8s initial watchdog + 8s post-reload watchdog = 16s) so this timer is a true
     /// last-resort deadlock backstop that should essentially never fire in normal operation —
     /// every real outcome (ready or failed) is already covered by onPageReady/onLoadFailure.
-    private let splashMaxDuration: TimeInterval = 20
+    ///
+    /// Now 25s: WebContainerView.Coordinator's recovery ladder (reloadFromOrigin at ~6s, a
+    /// brand-new WKWebView at ~12s, the error screen at ~20s) must always finish under the splash.
+    private let splashMaxDuration: TimeInterval = 25
     private let fadeDuration: TimeInterval = 0.3
 
     @State private var showDebugSheet = false
@@ -44,7 +47,7 @@ struct RootView: View {
                 reloadTrigger: reloadTrigger,
                 onPageReady: {
                     hasFailed = false
-                    dismissSplash(after: pageReadyFadeDelay)
+                    dismissSplash(after: pageReadyFadeDelay, reason: "app-rendered")
                 },
                 onLoadFailure: {
                     hasFailed = true
@@ -52,35 +55,39 @@ struct RootView: View {
                     // minimum display, not its full up-to-splashMaxDuration maximum) — found live
                     // while verifying this exact path: the error screen was already mounted
                     // underneath, just hidden by the splash.
-                    dismissSplash(after: 0)
+                    dismissSplash(after: 0, reason: "load-failure")
                 }
             )
             .ignoresSafeArea(.container, edges: .bottom)
 
+            // Brief: "keep [phase timings] in a ring buffer viewable in a hidden debug screen:
+            // long-press the splash." Only on the splash and the error screen now — on the whole
+            // ZStack it also swallowed long-presses meant for the page (photos, links). The same
+            // timings now reach the server on their own (LaunchDiagnosticsUploader).
             if hasFailed {
                 LoadErrorView(onRetry: retry)
+                    .onLongPressGesture(minimumDuration: 1.5) { showDebugSheet = true }
             }
 
             if showSplash {
+                // A plain full-screen colour + centred glyph (SplashOverlayView ignores every
+                // safe area) — checked against Jon's "terracotta band at the bottom" screenshot:
+                // that band was the WKWebView's own background in its bottom content inset (see
+                // WebContainerView.installFreshWebView), not this overlay sitting offset.
                 SplashOverlayView()
                     .transition(reduceMotion ? .identity : .opacity)
+                    .onLongPressGesture(minimumDuration: 1.5) { showDebugSheet = true }
             }
-        }
-        // Brief: "keep [phase timings] in a ring buffer viewable in a hidden debug screen:
-        // long-press the splash." Lives on the whole ZStack, not just the splash, so it's still
-        // reachable after the splash has gone — e.g. on the error screen, which is exactly when
-        // Jon would actually want to check what was slow.
-        .onLongPressGesture(minimumDuration: 1.5) {
-            showDebugSheet = true
         }
         .sheet(isPresented: $showDebugSheet) {
             LaunchPhaseDebugView()
         }
         .onAppear {
             LaunchPhaseLog.mark("rootview-appeared")
+            LaunchPhaseLog.mark("splash-shown")
             DispatchQueue.main.asyncAfter(deadline: .now() + splashMaxDuration) {
-                LaunchPhaseLog.mark("splash-max-duration-elapsed")
-                dismissSplash(after: 0)
+                if showSplash { LaunchPhaseLog.mark("splash-max-duration-elapsed") }
+                dismissSplash(after: 0, reason: "max-duration")
             }
         }
     }
@@ -89,13 +96,13 @@ struct RootView: View {
     /// genuinely painted) — the actual wait is never less than what's left of
     /// `minimumSplashDuration` from `launchTime`, so the splash is never dismissed before it's
     /// had a real minimum chance to be seen, however fast the page loads.
-    private func dismissSplash(after delay: TimeInterval) {
+    private func dismissSplash(after delay: TimeInterval, reason: String) {
         let elapsed = Date().timeIntervalSince(launchTime)
         let remainingMinimum = max(0, minimumSplashDuration - elapsed)
         let actualDelay = max(delay, remainingMinimum)
         DispatchQueue.main.asyncAfter(deadline: .now() + actualDelay) {
             guard showSplash else { return }
-            LaunchPhaseLog.mark("splash-hidden")
+            LaunchPhaseLog.mark("splash-hidden", reason)
             if reduceMotion {
                 showSplash = false
             } else {
