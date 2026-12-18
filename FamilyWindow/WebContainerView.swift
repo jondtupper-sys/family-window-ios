@@ -18,6 +18,7 @@ struct WebContainerView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        LaunchPhaseLog.mark("webview-creation-started")
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -29,6 +30,18 @@ struct WebContainerView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
+        // Brief's own suspicion while chasing "sits on the brown background for ages": whatever
+        // the WKWebView itself paints before the page's own CSS has loaded (its default
+        // background is white, not the page's eventual dark first-paint colour) should never be
+        // the thing a person actually sees — SplashOverlayView is meant to cover it entirely.
+        // Matching the webview's own idle background to the same terracotta as the splash/launch
+        // screen is a cheap, independent second layer of defence: even in a transient
+        // UIKit/SwiftUI compositing frame where this view's layer briefly shows through the
+        // overlay above it (the splash's ZStack ordering can't guarantee zero such frames on a
+        // real device the way it does in the simulator), what shows is the same brand colour as
+        // the splash, not a jarring, unrelated one.
+        webView.backgroundColor = UIColor(named: "LaunchBackground")
+        webView.scrollView.backgroundColor = UIColor(named: "LaunchBackground")
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic // honour safe areas, unlike a full-bleed kiosk app
         // Lets Safari's Web Inspector attach to this exact WKWebView (Develop menu, on a Mac on
@@ -45,6 +58,7 @@ struct WebContainerView: UIViewRepresentable {
 
         configuration.websiteDataStore.httpCookieStore.add(context.coordinator)
 
+        LaunchPhaseLog.mark("webview-created")
         context.coordinator.startLoad()
         return webView
     }
@@ -88,6 +102,7 @@ struct WebContainerView: UIViewRepresentable {
         func startLoad() {
             settled = false
             hasReloadedOnce = false
+            LaunchPhaseLog.mark("load-started")
             armWatchdog()
             webView?.load(URLRequest(url: AppConfig.baseURL))
         }
@@ -107,6 +122,7 @@ struct WebContainerView: UIViewRepresentable {
             guard !settled else { return }
             if !hasReloadedOnce {
                 hasReloadedOnce = true
+                LaunchPhaseLog.mark("watchdog-timeout-silent-reload")
                 WebDiagnostics.log.error("app not rendered within 8s — reloading silently once")
                 webView?.reload()
                 armWatchdog() // the reload gets its own fresh 8s window before giving up for real
@@ -127,6 +143,7 @@ struct WebContainerView: UIViewRepresentable {
             guard !settled else { return }
             settled = true
             watchdog?.cancel()
+            LaunchPhaseLog.mark("app-rendered")
             onPageReady()
         }
 
@@ -160,7 +177,9 @@ struct WebContainerView: UIViewRepresentable {
             // Never run two ceremonies at once — ASAuthorizationController's delegate is
             // one-shot per controller, and a second concurrent attempt would just conflict.
             // Also the "never loop" guard: a flood of signedOut messages collapses to the one
-            // already in flight, not a new attempt each time.
+            // already in flight, not a new attempt each time. registerPasskey shares this same
+            // guard — registration and assertion both drive an ASAuthorizationController, and
+            // running one of each at once would conflict exactly the same way.
             guard passkeyTask == nil else {
                 WebDiagnostics.log.error("ignoring \(type, privacy: .public) — a passkey ceremony is already in flight")
                 return
@@ -175,6 +194,16 @@ struct WebContainerView: UIViewRepresentable {
             case "requestPasskeySignIn":
                 passkeyTask = Task { [weak self] in
                     await self?.runNativePasskey(auto: false)
+                    self?.passkeyTask = nil
+                }
+            case "registerPasskey":
+                guard let csrfToken = body["csrfToken"] as? String, !csrfToken.isEmpty else {
+                    WebDiagnostics.log.error("registerPasskey message had no csrfToken")
+                    Task { [weak self] in await self?.reportNativeRegisterResult(ok: false, reason: "no csrfToken") }
+                    return
+                }
+                passkeyTask = Task { [weak self] in
+                    await self?.runNativePasskeyRegistration(csrfToken: csrfToken)
                     self?.passkeyTask = nil
                 }
             default:
@@ -200,6 +229,55 @@ struct WebContainerView: UIViewRepresentable {
                 // view (only the os_log detail differs, already logged inside NativePasskeyAuth).
                 await reportNativeResult(ok: false, reason: reason)
             }
+        }
+
+        // MARK: - Native passkey registration (brief, after a real device report — see README's
+        // "Face ID sign-in fails" section: web-side registration can land a passkey somewhere
+        // native assertion can't see, so registration goes native too, via
+        // NativePasskeyRegistration.swift).
+
+        private func runNativePasskeyRegistration(csrfToken: String) async {
+            guard let webView, let window = webView.window else {
+                WebDiagnostics.log.error("no window to anchor the passkey registration ceremony to")
+                await reportNativeRegisterResult(ok: false, reason: "no window")
+                return
+            }
+            guard let cookieHeader = await currentSessionCookieHeader(webView: webView) else {
+                WebDiagnostics.log.error("registerPasskey — no fw_session cookie in the webview's cookie store")
+                await reportNativeRegisterResult(ok: false, reason: "not signed in")
+                return
+            }
+            let registration = NativePasskeyRegistration()
+            let outcome = await registration.run(
+                cookieHeader: cookieHeader, csrfToken: csrfToken, deviceName: UIDevice.current.name, anchorWindow: window
+            )
+            switch outcome {
+            case .registered:
+                await reportNativeRegisterResult(ok: true, reason: nil)
+            case .failed(let reason):
+                await reportNativeRegisterResult(ok: false, reason: reason)
+            }
+        }
+
+        private func currentSessionCookieHeader(webView: WKWebView) async -> String? {
+            let cookies = await withCheckedContinuation { (continuation: CheckedContinuation<[HTTPCookie], Never>) in
+                webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+            }
+            guard let sessionCookie = cookies.first(where: { $0.name == "fw_session" }) else { return nil }
+            return "\(sessionCookie.name)=\(sessionCookie.value)"
+        }
+
+        private func reportNativeRegisterResult(ok: Bool, reason: String?) async {
+            var payload: [String: Any] = ["ok": ok]
+            if let reason { payload["reason"] = reason }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            // A separate callback from FamilyWindowNativeResult (NativePasskeyBridge.swift's own
+            // doc comment explains why: that one is wired to SignIn.tsx's sign-in state machine,
+            // not Profile -> Security's registration button).
+            let js = "window.FamilyWindowNativeRegisterResult && window.FamilyWindowNativeRegisterResult(\(json));"
+            _ = try? await webView?.evaluateJavaScript(js)
         }
 
         /// Brief: "Take the Set-Cookie session cookie... and put it into the WKWebView's
@@ -233,8 +311,17 @@ struct WebContainerView: UIViewRepresentable {
             _ = try? await webView?.evaluateJavaScript(js)
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            LaunchPhaseLog.mark("provisional-navigation-started")
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            LaunchPhaseLog.mark("navigation-committed")
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.scrollView.refreshControl?.endRefreshing()
+            LaunchPhaseLog.mark("navigation-finished")
             // Deliberately does NOT call onPageReady — see startLoad()'s comment. WebKit finishing
             // the navigation is not the same thing as the page having painted anything.
         }

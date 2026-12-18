@@ -600,6 +600,200 @@ error, malformed response) is caught and reported back to the page as
 `{ok:false, reason}` rather than left to hang, and the web side has its
 own independent 20s fallback timeout regardless.
 
+## Native passkey registration + launch-timing diagnostics (2026-12-18)
+
+Two real-device reports, both investigated and fixed in this pass.
+
+### 1. "You don't have any passwords or passkeys saved for this app"
+
+Jon's steps (on `f8b8cb7`): reinstall -> sign in with password ->
+Profile -> Security -> set up Face ID -> sign out -> tap "Sign in with
+Face ID". Apple's own sheet read "You don't have any passwords or
+passkeys saved for this app. You may be able to use one of the
+options below" (Scan QR Code / "More from Authenticator…" — Jon has
+Microsoft Authenticator installed as an AutoFill/passkey provider).
+Server evidence showed `register-options` -> `register-verify` 201
+(a passkey really was created, transports `["internal","hybrid"]`),
+then five `login-options` calls and no `/auth/passkey/login` — the
+native assertion genuinely found nothing.
+
+**Root cause**: registration (Profile -> Security's "Use Face ID to
+sign in" button) ran through the web's own `startRegistration()`
+(`@simplewebauthn/browser`, i.e. `navigator.credentials.create()`
+inside the WKWebView) — confirmed by reading
+`apps/web/src/screens/ProfileSecurity.tsx`'s `handleAddPasskey`.
+WebKit's own WebAuthn implementation can fulfil that call via
+whichever passkey/AutoFill provider the device currently has, which
+isn't necessarily iCloud Keychain if a third-party provider (like
+Authenticator) is registered — even with the server's own
+`authenticatorSelection.authenticatorAttachment: 'platform'`
+constraint, since that's advisory, not something the server can force
+from outside WebKit's own UI. `ASAuthorizationPlatformPublicKeyCredentialProvider`
+(the native *assertion* side, unchanged) only ever talks to iCloud
+Keychain — so a passkey created anywhere else is invisible to it by
+design, which matches the sheet's own wording exactly ("saved for
+this app" + "more from Authenticator…" as the suggested alternative).
+
+**Fix: registration goes native too**, using the same
+`ASAuthorizationPlatformPublicKeyCredentialProvider`, which guarantees
+the credential lands in iCloud Keychain — the one place the
+assertion side can ever find it.
+
+- `NativePasskeyBridge.swift`: `window.FamilyWindowNative` gains
+  `passkeyRegister: true`.
+- **Web contract** (for worker 504 — Profile -> Security's button,
+  when `FamilyWindowNative.passkeyRegister` is true, posts instead of
+  calling `startRegistration()` itself):
+  ```
+  {type:'registerPasskey', csrfToken: '<string>'}
+  ```
+  `csrfToken` is the page's own already-held token
+  (`getCsrfToken()` in `apps/web/src/lib/api.ts`) — native has no
+  API-token session at this point, only the WKWebView's session
+  cookie, so it needs the page to hand the token over rather than
+  fetching its own.
+  Native calls back a **new, separate** callback (deliberately not
+  `FamilyWindowNativeResult` — that one's wired to `SignIn.tsx`'s
+  20s-timeout state machine, not Profile -> Security's):
+  ```
+  window.FamilyWindowNativeRegisterResult({ok:true})
+  window.FamilyWindowNativeRegisterResult({ok:false, reason:'<string>'})
+  ```
+- `NativePasskeyRegistration.swift`: reads the session cookie straight
+  out of the WKWebView's own `httpCookieStore` (same "fw_session"
+  lookup `SignInBridge` already does), `POST
+  /me/passkeys/register-options` with that cookie + the page-supplied
+  CSRF token, runs `createCredentialRegistrationRequest(challenge:name:userID:)`
+  (`excludedCredentials` set when available — iOS 17.4+; this app's
+  deploymentTarget is 17.0, so this is a best-effort nicety, not load
+  bearing, guarded with `#available`), then `POST
+  /me/passkeys/register-verify` with the built attestation response,
+  and remembers the credential id in the Keychain exactly like a
+  successful native sign-in already does.
+- `PasskeyRegistration.swift` (`FamilyWindowShared`):
+  `PasskeyRegistrationBuilder` — the pure, OS-independent half (base64url
+  + exact `RegistrationResponseJSON` shape), covered by a new
+  `PasskeyRegistrationTests.swift` (same fixture-and-round-trip pattern
+  as the existing `PasskeyAssertionTests`).
+- `NativePasskeyErrorReporting.swift`: both ceremonies now log and
+  report back the *exact* `NSError` domain/code/localizedDescription,
+  not just `String(describing:)`'s often-opaque default. Real bug this
+  fixes: the assertion side's `.canceled` branch previously hardcoded
+  the bare word `"cancelled"` as the reason sent to the page in *every*
+  case — including this exact "no matching credential" scenario, which
+  Apple also reports as `.canceled` — making a real, diagnosable
+  failure indistinguishable from an actual user tapping Cancel. The
+  automatic (`auto:true`) path's reason is deliberately left as plain
+  `"cancelled"` still (never shown as an error, by design); the
+  explicit button-tap path now gets the full detail.
+
+**Checked, not just assumed:**
+- AASA is live in production and correct: `curl`'d
+  `https://family.tuppernet.co.uk/.well-known/apple-app-site-association`
+  directly — `{"webcredentials":{"apps":["6R76F5N4M8.uk.co.tuppernet.familywindow"]}}`,
+  matching `project.yml`'s `DEVELOPMENT_TEAM`/bundle id exactly. AASA
+  was never the problem.
+- `FamilyWindow.entitlements` (generated from `project.yml`, same
+  spec for every build configuration) declares
+  `com.apple.developer.associated-domains: webcredentials:family.tuppernet.co.uk` —
+  confirmed by reading the generated file directly.
+- `FamilyWindowShareTests` (12 tests now: the new registration test
+  plus the existing 11) all pass; `FamilyWindow`, `ShareSheetPreview`
+  build clean for the simulator with zero warnings.
+
+**Could not do**: `codesign -d --entitlements :- <app>` on an actual
+*signed* device build, as asked. `scripts/mac-build.sh device` hit
+its own already-documented fallback (`errSecInternalComponent` — no
+unlocked login-keychain signing-identity ACL over this SSH session)
+and produced only an *unsigned* device-target build (Swift compiles
+clean for `arm64-apple-ios17.0`, nothing more proven there). Signed
+entitlements on an actual device build need Jon to press Run once
+locally in Xcode first (the same one-time step the script already
+asks for), after which this worker can re-check over SSH. A real
+Face ID ceremony (registration or assertion) also can't be exercised
+headlessly at all — no Simulator automation exists for a real
+biometric prompt, and this worker has no device access; this is the
+same documented boundary as the earlier native-sign-in work.
+
+### 2. First launch sits on the brown background "for ages"
+
+Jon: the PWA's own dark first-paint shows through for a long time on
+a real device's first launch, with no splash covering it, until he
+kills and reopens the app.
+
+**Root cause, found by inspection (both timers' exact values), not
+guessed**: `RootView`'s own `splashMaxDuration` was **8 seconds** —
+and `WebContainerView.Coordinator`'s render watchdog *also* times out
+at 8 seconds, at which point it starts a deliberately-silent reload
+(brief's own original wording: meant to be invisible) and arms a
+*second* 8-second watchdog before giving up for real (worst case,
+~16s before the error screen appears). `RootView`'s independent timer
+forced the splash away at the exact same 8-second mark — i.e. right
+as the "invisible" reload began — uncovering the reloading (still
+blank/dark) WKWebView for up to another 8+ seconds. On a warm launch
+this never shows (everything's fast enough to beat 8s); on a genuinely
+slower first-ever cold launch (cold WebContent process spin-up, cold
+network, no service worker cache yet) it's a routine, not rare, gap.
+
+**Fix**: raised `splashMaxDuration` to 20s — safely above the
+Coordinator's own ~16s worst case — with a comment explaining why 8s
+was actively wrong rather than just conservative. It's now a true
+last-resort deadlock backstop (every real outcome is already covered
+by `onPageReady`/`onLoadFailure`), not a timer expected to fire in
+normal operation.
+
+**Second, independent layer of defence**: `WebContainerView`'s
+`WKWebView` now has `backgroundColor`/`scrollView.backgroundColor`
+set to the same `LaunchBackground` terracotta as the splash and
+static launch screen (previously unset — WKWebView's own default is
+white). If any transient UIKit/SwiftUI compositing frame ever shows
+the webview's own layer through the splash on a real device the way
+the simulator can't easily reproduce, what's seen is the same brand
+colour, not an unrelated jarring one.
+
+**Instrumentation added** (brief: "find out why the render is so slow
+on first launch... Instrument with os_log timestamps for each
+phase... keep them in a ring buffer viewable in a hidden debug
+screen"):
+- `LaunchPhaseLog.swift`: a 50-entry ring buffer of (phase,
+  milliseconds-since-launch) pairs, `os_log`'d immediately and kept in
+  memory for later inspection. Marked at: `app-init`,
+  `rootview-appeared`, `webview-creation-started`, `webview-created`,
+  `load-started`, `provisional-navigation-started`,
+  `navigation-committed`, `navigation-finished`,
+  `watchdog-timeout-silent-reload`, `app-rendered`, `splash-hidden`,
+  `splash-max-duration-elapsed`.
+- `LaunchPhaseDebugView.swift`: a plain, selectable-text sheet showing
+  the ring buffer, reachable by a 1.5s long-press anywhere on
+  `RootView` (not just the splash — it's also reachable on the error
+  screen, which is exactly when Jon would want to check it). A
+  web-side `?fwdebug` route (the brief's other suggested option) would
+  need an `apps/web` change, out of this worker's scope.
+- Readable live too: `xcrun simctl spawn booted log stream --predicate
+  'subsystem == "uk.co.tuppernet.familywindow" AND category ==
+  "launch-phase"'`.
+
+**Investigated, not fixed (needs real-device timings to confirm)**:
+- Service worker registration (`apps/web/src/main.tsx`): fires on
+  `window.addEventListener('load', ...)`, i.e. *after* the page's own
+  load event — by which point the render-detection signal (`#root`
+  has children) should already have fired. Read directly; unlikely to
+  be the direct cause of a slow *first paint* specifically, though a
+  cold SW precache fetch competing for bandwidth immediately
+  afterwards could still make the whole experience feel slower.
+  Flagged to 504 as a nice-to-have, not a proven fix: consider
+  skipping `serviceWorker.register` entirely when
+  `window.FamilyWindowNative` exists, since the native app has no use
+  for an installed service worker's offline/push behaviour anyway (see
+  the picker/push work's own native-APNs replacement).
+- `SignInBridge`/cookie-observer/Keychain-first-access/`websiteDataStore`
+  initialisation: read through; nothing synchronous/blocking found on
+  the main thread beyond what was already there.
+- **If this still happens after this fix**, the long-press debug sheet
+  now gives Jon exact phase timings to send back — this worker cannot
+  reproduce a real device's first-ever cold-launch network/WebContent
+  timing from here.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

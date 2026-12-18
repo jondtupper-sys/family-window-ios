@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct FamilyWindowApp: App {
     init() {
+        LaunchPhaseLog.mark("app-init")
         // Debug/simulator convenience only:
         //   SIMCTL_CHILD_FW_API_BASE_URL=http://127.0.0.1:8580 xcrun simctl launch booted <bundle id>
         // `simctl` forwards any SIMCTL_CHILD_*-prefixed env var to the launched process with that

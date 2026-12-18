@@ -16,11 +16,26 @@ struct RootView: View {
 
     /// Brief (after the first cut faded too fast on a real device to ever be seen): a minimum
     /// ~1.2s on screen, every cold launch, regardless of how fast the page actually loads —
-    /// then the existing "fades on first paint + tiny delay, or 8s max" behaviour.
+    /// then the existing "fades on first paint + tiny delay, or splashMaxDuration max" behaviour.
     private let minimumSplashDuration: TimeInterval = 1.2
     private let pageReadyFadeDelay: TimeInterval = 0.25
-    private let splashMaxDuration: TimeInterval = 8
+    /// Real bug found while investigating a "sits on the brown background for ages" report:
+    /// this used to be 8s — exactly WebContainerView.Coordinator's own first watchdog timeout.
+    /// At that same mark, the watchdog kicks off its "one silent reload" (brief's own wording:
+    /// meant to be invisible), but this timer was simultaneously forcing the splash away,
+    /// uncovering that reload-in-progress WKWebView for however much longer the reload itself
+    /// took — up to another 8s before the Coordinator's own second watchdog gives up and the
+    /// real error screen appears. On a first-ever cold launch (slow WebContent
+    /// process spin-up, cold network, no service worker cache yet — see README), 8s is exactly
+    /// the kind of mark a slow-but-not-stuck load blows through routinely, so this was a
+    /// reliably reproducible gap, not a rare race. Set safely above the Coordinator's own total
+    /// worst case (8s initial watchdog + 8s post-reload watchdog = 16s) so this timer is a true
+    /// last-resort deadlock backstop that should essentially never fire in normal operation —
+    /// every real outcome (ready or failed) is already covered by onPageReady/onLoadFailure.
+    private let splashMaxDuration: TimeInterval = 20
     private let fadeDuration: TimeInterval = 0.3
+
+    @State private var showDebugSheet = false
 
     var body: some View {
         ZStack {
@@ -34,8 +49,8 @@ struct RootView: View {
                 onLoadFailure: {
                     hasFailed = true
                     // A failure must reveal the error screen promptly (after the splash's own
-                    // minimum display, not its full up-to-8s maximum) — found live while
-                    // verifying this exact path: the error screen was already mounted
+                    // minimum display, not its full up-to-splashMaxDuration maximum) — found live
+                    // while verifying this exact path: the error screen was already mounted
                     // underneath, just hidden by the splash.
                     dismissSplash(after: 0)
                 }
@@ -51,8 +66,20 @@ struct RootView: View {
                     .transition(reduceMotion ? .identity : .opacity)
             }
         }
+        // Brief: "keep [phase timings] in a ring buffer viewable in a hidden debug screen:
+        // long-press the splash." Lives on the whole ZStack, not just the splash, so it's still
+        // reachable after the splash has gone — e.g. on the error screen, which is exactly when
+        // Jon would actually want to check what was slow.
+        .onLongPressGesture(minimumDuration: 1.5) {
+            showDebugSheet = true
+        }
+        .sheet(isPresented: $showDebugSheet) {
+            LaunchPhaseDebugView()
+        }
         .onAppear {
+            LaunchPhaseLog.mark("rootview-appeared")
             DispatchQueue.main.asyncAfter(deadline: .now() + splashMaxDuration) {
+                LaunchPhaseLog.mark("splash-max-duration-elapsed")
                 dismissSplash(after: 0)
             }
         }
@@ -68,6 +95,7 @@ struct RootView: View {
         let actualDelay = max(delay, remainingMinimum)
         DispatchQueue.main.asyncAfter(deadline: .now() + actualDelay) {
             guard showSplash else { return }
+            LaunchPhaseLog.mark("splash-hidden")
             if reduceMotion {
                 showSplash = false
             } else {

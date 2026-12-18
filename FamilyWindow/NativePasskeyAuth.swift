@@ -57,11 +57,20 @@ final class NativePasskeyAuth: NSObject {
             KeychainStore.saveRememberedPasskeyCredentialId(response.id)
             return .signedIn(cookieHeader: cookieHeader)
         } catch let error as ASAuthorizationError where error.code == .canceled {
-            Self.log.error("ceremony cancelled (auto=\(auto, privacy: .public))")
-            return auto ? .notAttempted(reason: "cancelled") : .failed(reason: "cancelled")
+            let detail = NativePasskeyErrorReporting.describe(error)
+            Self.log.error("ceremony cancelled (auto=\(auto, privacy: .public)): \(detail, privacy: .public)")
+            // The auto path's reason is deliberately left as the bare word "cancelled" — brief:
+            // "Never shown as an error", the page just falls back to its form silently. The
+            // button-tap path gets the full domain/code detail instead of just "cancelled": a
+            // real report showed the system sheet reading "You don't have any passwords or
+            // passkeys saved for this app" (no matching iCloud Keychain credential) end in this
+            // exact .canceled branch, indistinguishable from an actual user cancellation unless
+            // the detail comes along too.
+            return auto ? .notAttempted(reason: "cancelled") : .failed(reason: "cancelled: \(detail)")
         } catch {
-            Self.log.error("ceremony failed (auto=\(auto, privacy: .public)): \(String(describing: error), privacy: .public)")
-            return auto ? .notAttempted(reason: "\(error)") : .failed(reason: "\(error)")
+            let detail = NativePasskeyErrorReporting.describe(error)
+            Self.log.error("ceremony failed (auto=\(auto, privacy: .public)): \(detail, privacy: .public)")
+            return auto ? .notAttempted(reason: detail) : .failed(reason: detail)
         }
     }
 
