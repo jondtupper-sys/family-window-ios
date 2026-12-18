@@ -1,10 +1,13 @@
 import WebKit
 
-/// The web<->native contract (brief, matched exactly with worker 504's web-side change):
-///   - `window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true }`,
-///     injected at document start — `passkey` tells the SignIn screen not to call
-///     `navigator.credentials` itself; `passkeyRegister` tells Profile -> Security's
-///     "Use Face ID to sign in" button the same, for registration.
+/// The web<->native contract (brief, matched exactly with worker 504's web-side change) —
+/// `window.FamilyWindowNative` is the one shared flag object, extended with each new native-only
+/// capability rather than growing a separate injected object per feature:
+///   - `window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true,
+///     picker: true }`, injected at document start — `passkey` tells the SignIn screen not to
+///     call `navigator.credentials` itself; `passkeyRegister` tells Profile -> Security's
+///     "Use Face ID to sign in" button the same, for registration; `picker` is the native photo
+///     picker (NativePhotoPicker.swift).
 ///   - **Sign-in**: the page posts `{type:'signedOut', auto:true}` on mount (if the
 ///     remembered-passkey flag is on) or `{type:'requestPasskeySignIn'}` (Face ID button) to
 ///     `window.webkit.messageHandlers.fwNative`. Native calls
@@ -19,13 +22,23 @@ import WebKit
 ///     Native calls back `window.FamilyWindowNativeRegisterResult({ok:true})` or
 ///     `{ok:false, reason})` — a SEPARATE callback from FamilyWindowNativeResult, since that one
 ///     is wired to SignIn.tsx's 20s-timeout state machine, not Profile -> Security's.
+///   - **Photo picker**: the page posts `{type:'pickPhotos', max:N, append:bool}`. Native
+///     presents PHPickerViewController and calls back
+///     `window.FamilyWindowNativePicked({type:'pickedPhotos', items:[...], cancelled:bool})`
+///     (NativePhotoPicker.swift / WebContainerView.Coordinator.runPhotoPicker). Each item is
+///     `{url, name, mime, takenAt?, lat?, lon?}`, where `url` is a `fwnative://picked/<id>` URL
+///     the page can `fetch()`, and `takenAt` (when present) is day-precision —
+///     `{precision:'day', year, month, day}`, matching the web's own EventDate shape.
+///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
+///     permission prompt native already shows automatically right after a successful sign-in
+///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.
 enum NativePasskeyBridge {
     static let bridgeScript: WKUserScript = {
         // The confirmation line reuses the existing fwDiagnostics handler (not a new concept) —
         // cheap, permanent evidence in os_log that the bridge actually loaded, both for this
         // worker's own verification and for anyone debugging a real report later.
         let source = """
-        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true };
+        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true };
         try { window.webkit.messageHandlers.fwDiagnostics.postMessage({ kind: 'native-bridge-loaded', detail: 'FamilyWindowNative installed' }); } catch (e) {}
         """
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)

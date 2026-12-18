@@ -87,6 +87,14 @@ targets:
         # the Share Extension never runs a WKWebView or calls WebAuthn, so it gets no entitlement.
         com.apple.developer.associated-domains:
           - webcredentials:family.tuppernet.co.uk
+        # Debug/simulator builds are always sandbox-signed (matches
+        # NativePushNotifications.environment's own #if DEBUG check) — Release/App Store
+        # archives need this flipped to "production", same as every other app. Declared here,
+        # not left for Xcode's "Signing & Capabilities" checkbox to write, because XcodeGen
+        # overwrites `properties:`-less entitlements files with an empty <dict/> on every
+        # `xcodegen generate` (confirmed live in the sibling lcars-ios project, project.yml) —
+        # without this key present, a regenerate would silently delete it.
+        aps-environment: development
     attributes:
       SystemCapabilities:
         com.apple.ApplicationGroups.iOS:
@@ -94,6 +102,8 @@ targets:
         com.apple.Keychain:
           enabled: true
         com.apple.AssociatedDomains:
+          enabled: true
+        com.apple.Push:
           enabled: true
     settings:
       base:

@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct FamilyWindowApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     init() {
         LaunchPhaseLog.mark("app-init")
         // Debug/simulator convenience only:

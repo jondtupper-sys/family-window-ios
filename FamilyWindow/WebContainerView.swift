@@ -27,6 +27,7 @@ struct WebContainerView: UIViewRepresentable {
         configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
         configuration.userContentController.add(context.coordinator, name: "fwNative")
         configuration.userContentController.addUserScript(NativePasskeyBridge.bridgeScript)
+        configuration.setURLSchemeHandler(NativeFileSchemeHandler.shared, forURLScheme: NativeFileSchemeHandler.scheme)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -93,6 +94,25 @@ struct WebContainerView: UIViewRepresentable {
             self.signInBridge = signInBridge
             self.onPageReady = onPageReady
             self.onLoadFailure = onLoadFailure
+            super.init()
+            // A tapped push notification (AppDelegate, which has no reference to this webView)
+            // posts here; this is how the tap reaches the live page. Brief: "On a notification
+            // tap, open the item... navigate the web view to the viewer route."
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(handleOpenItemNotification(_:)), name: OpenItemNotification.name, object: nil
+            )
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        @objc private func handleOpenItemNotification(_ notification: Notification) {
+            guard let itemId = notification.userInfo?["itemId"] as? String else { return }
+            var components = URLComponents(url: AppConfig.baseURL, resolvingAgainstBaseURL: false)
+            components?.queryItems = [URLQueryItem(name: "item", value: itemId)]
+            guard let url = components?.url else { return }
+            webView?.load(URLRequest(url: url))
         }
 
         /// (Re)starts loading the production URL and arms the render watchdog. "Ready" is no
@@ -174,6 +194,18 @@ struct WebContainerView: UIViewRepresentable {
 
         private func handleNativeMessage(_ message: WKScriptMessage) {
             guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+            switch type {
+            case "enableNotifications":
+                // No in-flight guard needed — this just opens the system permission sheet, which
+                // iOS itself already de-dupes/no-ops on a repeat call.
+                NativePushNotifications.requestPermissionExplicitly()
+                return
+            case "pickPhotos":
+                handlePickPhotos(body)
+                return
+            default:
+                break
+            }
             // Never run two ceremonies at once — ASAuthorizationController's delegate is
             // one-shot per controller, and a second concurrent attempt would just conflict.
             // Also the "never loop" guard: a flood of signedOut messages collapses to the one
@@ -209,6 +241,75 @@ struct WebContainerView: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        // MARK: - Native photo picker (brief: "skips the iOS Photo Library / Take Photo / Choose
+        // Files menu" — a PHPickerViewController instead, with files handed to the page over the
+        // fwnative:// scheme handler rather than base64, to avoid bloating evaluateJavaScript
+        // calls for large videos).
+
+        private var pickerTask: Task<Void, Never>?
+
+        private func handlePickPhotos(_ body: [String: Any]) {
+            guard pickerTask == nil else {
+                WebDiagnostics.log.error("ignoring pickPhotos — a picker is already in flight")
+                return
+            }
+            let max = (body["max"] as? Int) ?? 10
+            let append = (body["append"] as? Bool) ?? false
+            pickerTask = Task { [weak self] in
+                await self?.runPhotoPicker(max: max, append: append)
+                self?.pickerTask = nil
+            }
+        }
+
+        private func runPhotoPicker(max: Int, append: Bool) async {
+            guard let presenter = webView?.window?.rootViewController else {
+                WebDiagnostics.log.error("no view controller to present the photo picker from")
+                await reportPickedPhotos(items: [], cancelled: true)
+                return
+            }
+            // A fresh pick replaces whatever the scheme handler was still serving from a previous
+            // one — unless the page asked to append to an in-progress selection, in which case
+            // those files must stay registered and reachable.
+            if !append {
+                NativeFileSchemeHandler.shared.clearAll()
+            }
+            let picker = NativePhotoPicker()
+            let outcome = await picker.present(max: max, from: presenter)
+            switch outcome {
+            case .cancelled:
+                await reportPickedPhotos(items: [], cancelled: true)
+            case .picked(let pickedItems):
+                var payloadItems: [[String: Any]] = []
+                for item in pickedItems {
+                    NativeFileSchemeHandler.shared.register(id: item.id, fileURL: item.fileURL, mime: item.mime)
+                    var payload: [String: Any] = [
+                        "url": "\(NativeFileSchemeHandler.scheme)://picked/\(item.id)",
+                        "name": item.name,
+                        "mime": item.mime,
+                    ]
+                    // Matches the web's own EventDate shape (apps/web/src/screens/wizard/readPhotoExif.ts:
+                    // `{ precision: 'day', year, month, day }`), day-precision only — never a full
+                    // timestamp, since that's not what EXIF DateTimeOriginal actually guarantees.
+                    if case let .day(year, month, day) = item.eventDate {
+                        payload["takenAt"] = ["precision": "day", "year": year, "month": month, "day": day]
+                    }
+                    if let lat = item.lat { payload["lat"] = lat }
+                    if let lon = item.lon { payload["lon"] = lon }
+                    payloadItems.append(payload)
+                }
+                await reportPickedPhotos(items: payloadItems, cancelled: false)
+            }
+        }
+
+        private func reportPickedPhotos(items: [[String: Any]], cancelled: Bool) async {
+            let payload: [String: Any] = ["type": "pickedPhotos", "items": items, "cancelled": cancelled]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            let js = "window.FamilyWindowNativePicked && window.FamilyWindowNativePicked(\(json));"
+            _ = try? await webView?.evaluateJavaScript(js)
         }
 
         private func runNativePasskey(auto: Bool) async {
@@ -299,6 +400,7 @@ struct WebContainerView: UIViewRepresentable {
                 }
             }
             webView.reload()
+            NativePushNotifications.requestPermissionAfterSignIn()
         }
 
         private func reportNativeResult(ok: Bool, reason: String?) async {

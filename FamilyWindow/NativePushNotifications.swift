@@ -1,0 +1,97 @@
+import Foundation
+import OSLog
+import UIKit
+import UserNotifications
+
+/// Native push (APNs) replacing web push *inside this app* (brief) — the web app's own
+/// service-worker-based push ("loves-and-push") is unaffected for anyone using Safari/the PWA;
+/// this only covers notifications while using the native container app, which can't run a
+/// service worker at all.
+@MainActor
+enum NativePushNotifications {
+    static let log = Logger(subsystem: "uk.co.tuppernet.familywindow", category: "push")
+    private static let hasRequestedKey = "fw.hasRequestedPushPermission"
+
+    /// Brief: "Ask once, after sign-in... Your call; justify it." Chose automatic, right after a
+    /// real sign-in succeeds (not at cold launch) — Jon already knows this app sends
+    /// notifications (today's web-push "loves-and-push" feature trained that expectation), so a
+    /// native re-ask isn't introducing a surprising new concept, and "right after signing in"
+    /// satisfies the HIG's "ask with context, not at first launch" without needing a bespoke
+    /// pre-prompt screen. Gated to once per install regardless of how many sign-ins happen —
+    /// iOS itself would silently no-op a repeat `requestAuthorization` call anyway, but this
+    /// avoids even trying. The brief's explicit `{type:'enableNotifications'}` message is also
+    /// wired to this same underlying call (`requestPermissionExplicitly`), so 504 can add a
+    /// friendlier in-app pre-prompt later with zero native change.
+    static func requestPermissionAfterSignIn() {
+        guard !UserDefaults.standard.bool(forKey: hasRequestedKey) else { return }
+        requestPermission()
+    }
+
+    static func requestPermissionExplicitly() {
+        requestPermission()
+    }
+
+    private static func requestPermission() {
+        UserDefaults.standard.set(true, forKey: hasRequestedKey)
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+            if let error {
+                log.error("requestAuthorization failed: \(error.localizedDescription, privacy: .public)")
+            }
+            guard granted else {
+                log.notice("push permission denied")
+                return
+            }
+            Task { @MainActor in UIApplication.shared.registerForRemoteNotifications() }
+        }
+    }
+
+    /// Called from AppDelegate once APNs hands back a real device token.
+    static func didRegister(deviceToken: Data) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task { await submit(deviceTokenHex: hex) }
+    }
+
+    static func didFailToRegister(error: Error) {
+        log.error("didFailToRegisterForRemoteNotifications: \(error.localizedDescription, privacy: .public)")
+    }
+
+    /// Debug builds are always signed for the sandbox APNs environment, Release/App Store builds
+    /// for production — the common, pragmatic way to report this without parsing the embedded
+    /// provisioning profile at runtime. The server needs this to know which APNs environment to
+    /// actually send to (brief: "environment sandbox or production").
+    private static var environment: String {
+        #if DEBUG
+        "sandbox"
+        #else
+        "production"
+        #endif
+    }
+
+    private static func submit(deviceTokenHex: String) async {
+        guard let (cookieHeader, csrfToken) = await CurrentSession.current() else {
+            log.notice("no active session yet — device token not submitted (will retry next time a sign-in completes)")
+            return
+        }
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me/apns-tokens"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue(csrfToken, forHTTPHeaderField: "X-CSRF-Token")
+        request.httpBody = try? JSONEncoder().encode([
+            "deviceToken": deviceTokenHex,
+            "environment": environment,
+            "deviceName": UIDevice.current.name,
+        ])
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                log.error("apns-tokens POST failed: \(status) \(String(data: data, encoding: .utf8) ?? "", privacy: .public)")
+                return
+            }
+            log.notice("apns device token registered (\(environment, privacy: .public))")
+        } catch {
+            log.error("apns-tokens POST network error: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}

@@ -47,6 +47,7 @@ final class SignInBridge: ObservableObject {
             let minted = try await APIClient.mintAppToken(sessionCookie: cookieHeader, csrfToken: csrfToken, deviceName: deviceName)
             KeychainStore.save(minted)
             lastError = nil
+            NativePushNotifications.requestPermissionAfterSignIn()
         } catch {
             lastError = "\(error)"
             attempted = false // a transient failure (offline, server restarting) should retry on the next cookie change / relaunch
