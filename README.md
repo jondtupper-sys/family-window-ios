@@ -66,46 +66,137 @@ touches anything already running on Jon's Mac.
 
 ## What Jon needs to do by hand
 
-**1. Apple Developer Portal (developer.apple.com, the paid team 6R76F5N4M8):**
+Everything below is interactive (Apple ID sign-in, the developer portal,
+Xcode's GUI, App Store Connect) — none of it can be done headlessly over
+SSH, which is why it's listed here rather than done by a worker.
 
-- Register two App IDs:
-  - `uk.co.tuppernet.familywindow` (the container app)
-  - `uk.co.tuppernet.familywindow.share` (the Share Extension)
-  - Both need the **App Groups** and **Keychain Sharing** capabilities
-    ticked on.
-- Register one App Group: `group.uk.co.tuppernet.familywindow`, assigned to
-  both App IDs above.
-- Let Xcode generate/download provisioning profiles for both App IDs once
-  the above exists (`-allowProvisioningUpdates`, already in
-  `mac-build.sh device`, handles this automatically once an Apple ID with
-  access to this team is signed into Xcode on the Mac — see next point).
+### 1. Developer Portal (developer.apple.com/account, team 6R76F5N4M8)
 
-**2. Sign into Xcode on the Mac.** The signed device build failed over SSH
-with:
+Under **Certificates, Identifiers & Profiles -> Identifiers**:
+
+1. Register App ID `uk.co.tuppernet.familywindow` (the container app).
+   Description: "Family Window". Capabilities: tick **App Groups** and
+   **Keychain Sharing**.
+2. Register App ID `uk.co.tuppernet.familywindow.share` (the Share
+   Extension). Same two capabilities: **App Groups**, **Keychain Sharing**.
+3. Under **Identifiers -> App Groups**, register
+   `group.uk.co.tuppernet.familywindow`, then edit both App IDs above and
+   assign them to this App Group (under each App ID's App Groups
+   capability, "Edit" -> tick the group).
+4. Nothing to do for `uk.co.tuppernet.familywindow.sharepreview` — that's
+   the QA-only `ShareSheetPreview` target (see above), simulator-only,
+   never signed, no portal entry needed.
+5. You don't need to hand-create provisioning profiles — once the two App
+   IDs and the App Group exist, Xcode generates/updates profiles
+   automatically the first time you build or run (step 3 below), as long
+   as "Automatically manage signing" is on (it is, by default, for both
+   targets).
+
+### 2. Get the project onto your Mac
+
+This repo has **not been pushed anywhere** (worker instructions explicitly
+said not to) — it only exists at `/root/family-window-ios` on the Linux
+box, and a plain `rsync` (no `.git`) mirror this worker made at
+`~/family-window-ios` on your Mac while testing. That mirror is good
+enough to open and run right now (step 3), but it's not a real git
+checkout, so `git pull` won't work there yet.
+
+For a proper git checkout on your Mac, ask whoever is reviewing this
+(the Driver) to push `/root/family-window-ios` to a private GitHub repo
+first (same convention as `lcars-dash`/`lcars-ios`), then:
 
 ```
-error: No Accounts: Add a new account in Accounts settings.
+git clone <the pushed repo URL> ~/family-window-ios-git
+cd ~/family-window-ios-git
+~/.local/xcodegen/bin/xcodegen generate --spec project.yml
+open FamilyWindow.xcodeproj
 ```
 
-This is an interactive step — Xcode -> Settings -> Accounts -> add the Apple
-ID for the 6R76F5N4M8 team. SSH sessions have no Keychain/Xcode session of
-their own, same limitation `lcars-ios` documents for its own signed builds
-(`errSecInternalComponent`). After signing in once in the GUI, re-running
-`mac-build.sh device` over SSH should succeed on its own.
+Until that push happens, you can just use the existing
+`~/family-window-ios/FamilyWindow.xcodeproj` the worker already generated
+there — it's current as of this task.
 
-**3. Press Run once in Xcode**, same as `lcars-ios`'s own note: this is also
-what grants the login keychain's signing-identity ACL "Always Allow" for
-`codesign`, which SSH-driven builds need afterwards.
+### 3. Open the project, select your team, run on your iPhone
 
-**4. Install on the phone / TestFlight.** Not done by this worker (out of
-scope — no deploy, push, or TestFlight upload was performed). Once signed
-device builds succeed:
-- `xcrun devicectl device install app` + `process launch` onto Tuppers
-  iPhone, as `lcars-ios`'s script does, for a direct install; or
-- archive (`xcodebuild archive` + `-exportArchive`) and upload via
-  Transporter/Xcode Organizer for TestFlight — a human step in App Store
-  Connect (internal testers, build processing, etc.) that this worker was
-  explicitly told not to perform.
+1. `open ~/family-window-ios/FamilyWindow.xcodeproj` (or double-click it in
+   Finder).
+2. **Xcode -> Settings -> Accounts** -> add your Apple ID if it's not
+   already there (this is the one interactive step no SSH build could do —
+   every signed build attempt over SSH failed with "No Accounts: Add a new
+   account in Accounts settings" for exactly this reason).
+3. Select the **FamilyWindow** scheme (top bar), and your iPhone as the run
+   destination (not a Simulator).
+4. Click each target in the project navigator (**FamilyWindow**, then
+   **FamilyWindowShare**) -> **Signing & Capabilities** tab -> confirm
+   **Team** shows your name/team (6R76F5N4M8) and there's no red error
+   banner. If step 1 registered the App Group a moment ago, you may need
+   to click the small refresh/retry icon next to the error once.
+5. Press **Run** (▶). First run on-device: iOS will refuse to launch until
+   you trust the developer certificate — **Settings -> General -> VPN &
+   Device Management** on the iPhone, tap your Apple ID under "Developer
+   App", **Trust**. Then press Run again.
+6. This first Run is also what grants your Mac's login keychain the
+   codesign "Always Allow" permission that SSH-driven builds need — after
+   this, `scripts/mac-build.sh device` should succeed non-interactively too.
+
+### 4. Sign in and test Share from Photos
+
+1. Open the **Family Window** app on your phone — it loads
+   https://family.tuppernet.co.uk in-app. Sign in with your real family
+   account, same as in a browser.
+2. Nothing else to do here — the app watches for the session cookie the
+   instant you're signed in and silently mints + stores an upload token in
+   the Keychain. There's no visible confirmation of this today (a later
+   Profile -> Security screen will show it) — if Share (next step) works,
+   it worked.
+3. Open **Photos**, pick a photo (or a few, up to 20), tap the **Share**
+   icon, and look for **Family Window** in the row of apps. If it's not
+   there yet, scroll that row to the end and tap **More**, then toggle
+   **Family Window** on — this is standard one-time iOS behaviour for any
+   brand-new Share Extension, not specific to this app.
+4. Tapping **Family Window** should open the compact sheet: your photo(s)
+   as thumbnails, "Who's in it?" with the recent-people grid and search, an
+   optional caption, and **Send to the frame**. Tap Send, watch it reach
+   "Sent ✓", and check the item shows up for real in the web portal /
+   frame shortly after.
+5. If it instead says "Open Family Window and sign in first": step 1/2
+   above didn't complete — open the app, confirm you're actually signed in
+   (not just on the sign-in screen), and try Share again.
+
+### 5. Archive, upload to App Store Connect, invite testers
+
+1. Select **Any iOS Device (arm64)** (or your plugged-in iPhone) as the
+   destination, scheme **FamilyWindow** — Archive only works for a device
+   destination, not Simulator.
+2. **Product -> Archive**. Wait for it to finish; the Organizer window
+   opens automatically on the new archive.
+3. In Organizer, select the archive -> **Distribute App** -> **TestFlight &
+   App Store** -> **Upload** -> follow the prompts (automatic signing is
+   fine). If App Store Connect doesn't yet have an app record for
+   `uk.co.tuppernet.familywindow`, Xcode will offer to create one — accept
+   it (or create it yourself first at appstoreconnect.apple.com -> **My
+   Apps -> +New App**, matching bundle ID and name "Family Window").
+4. Wait for Apple to finish **processing** the build (an email arrives;
+   can take anywhere from a few minutes to over an hour) before it's
+   selectable in TestFlight.
+5. In App Store Connect -> your app -> **TestFlight** tab:
+   - **Internal Testing** (what was asked for): internal testers must
+     already be **Users and Access** members of your Apple Developer
+     account/App Store Connect team with a role that has app access
+     (e.g. App Manager, Developer). On an Individual membership, adding
+     Kath, Sarah and Sacha as full team members just to test is a bigger
+     step than it sounds — worth knowing before you start. Once they're
+     added as users (**Users and Access -> +**) and the processed build is
+     attached to an Internal Testing group, they get a TestFlight email/
+     notification automatically — no extra Beta App Review needed for
+     internal testing.
+   - **External Testing** (likely simpler for family members): create a
+     testing group, add Kath/Sarah/Sacha by email only (no Developer
+     account needed on their end), attach the build. External groups
+     require one quick **Beta App Review** the first time (usually fast,
+     not the full App Store review) before testers can install.
+6. Kath/Sarah/Sacha install the **TestFlight** app from the App Store, open
+   the invite link/email, and install Family Window through it.
 
 ## Risks / known limits
 
