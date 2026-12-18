@@ -71,6 +71,11 @@ targets:
         # Keychain is gated by Face ID, and iOS refuses Face ID without this string (it's shown
         # once, in the system's own "Allow Family Window to use Face ID?" prompt).
         NSFaceIDUsageDescription: Family Window uses Face ID to sign you straight in.
+        # "Record a voice message" (milestone B) — the web app records with getUserMedia inside
+        # the WKWebView, and iOS refuses the microphone without this string (shown once, in the
+        # system's "Allow Family Window to use the microphone?" prompt). WebContainerView's
+        # WKUIDelegate only ever grants it to the app's own site (MediaCapturePolicy.swift).
+        NSMicrophoneUsageDescription: Family Window uses the microphone so you can record a voice message for Mum and Dad.
         # The Share Extension's "Open Family Window and sign in first" button opens this.
         CFBundleURLTypes:
           - CFBundleURLSchemes:

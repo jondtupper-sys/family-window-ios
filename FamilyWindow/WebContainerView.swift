@@ -43,7 +43,7 @@ struct WebContainerView: UIViewRepresentable {
         coordinator.tearDownWebView()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver, WKScriptMessageHandler {
         weak var webView: WKWebView?
         weak var host: WebViewHost?
         let signInBridge: SignInBridge
@@ -147,6 +147,8 @@ struct WebContainerView: UIViewRepresentable {
 
             let webView = WKWebView(frame: host?.bounds ?? .zero, configuration: configuration)
             webView.navigationDelegate = self
+            // Only for requestMediaCapturePermissionFor (below) — "Record a voice message".
+            webView.uiDelegate = self
             // The page's own first-paint colour (apps/web/index.html's inline style), not the
             // splash terracotta: Jon's screenshot showed a terracotta band across the bottom ~4%
             // of the sign-in page — this WKWebView's own background showing through the bottom
@@ -695,6 +697,28 @@ struct WebContainerView: UIViewRepresentable {
         /// reloads it. Production evidence (2026-12-18 12:11:39, Jon's first launch after
         /// install): the first `GET /` was never followed by the page's own `/api/v1/me`, then a
         /// second fresh `GET /` 1.8s later loaded normally — exactly this path's signature.
+        /// "Record a voice message": grants the microphone to the app's own site without WebKit's
+        /// extra in-page prompt (iOS's own one-time microphone permission still applies on top,
+        /// via NSMicrophoneUsageDescription). Anything else — another origin, an iframe, the
+        /// camera — is denied. See MediaCapturePolicy for the rules.
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            let allowed = MediaCapturePolicy.shouldGrant(
+                originProtocol: origin.protocol,
+                originHost: origin.host,
+                originPort: origin.port,
+                isMicrophoneOnly: type == .microphone,
+                isMainFrame: frame.isMainFrame,
+                appBaseURL: AppConfig.baseURL
+            )
+            decisionHandler(allowed ? .grant : .deny)
+        }
+
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             LaunchPhaseLog.mark("content-process-terminated", hasRenderedOnce ? "after-render" : "before-render")
             WebDiagnostics.log.error("webContentProcessDidTerminate — recovering")
