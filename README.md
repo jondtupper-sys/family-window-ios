@@ -16,13 +16,28 @@ approach).
 - `FamilyWindowShare/` — the Share Extension. `ShareViewController.swift` is
   the NSExtension entry point; `ShareSheetView.swift` +
   `ShareSheetViewModel.swift` are the actual compact SwiftUI sheet (Golden
-  Hour styling); `PendingAttachment.swift` copies each shared file into the
-  extension's own sandbox and reads EXIF date/GPS on-device.
+  Hour styling, full height, content anchored under a compact Cancel/title
+  nav bar — not a system compose sheet); `PeopleSearch.swift` is the
+  word-start people search, ported 1:1 from apps/web's
+  `lib/peopleSearch.ts`; `PendingAttachment.swift` copies each shared file
+  into the extension's own sandbox and reads EXIF date/GPS on-device. The
+  "Who's in it?" grid mirrors apps/web's `PeoplePicker.tsx`/`.person-tile`
+  styling: coloured initial avatars (same hash-based palette as the web,
+  `GoldenHourPalette.swift`), name + relationship, filled accent when
+  selected, plus "+ Add '...'" for someone not yet known (asks for the
+  relationship once, same common-relationships list as the web).
+  Legibility: large system-font sizes throughout rather than a bundled
+  third-party font (the brief's own fallback option) — Atkinson
+  Hyperlegible wasn't vendored, to avoid committing an unverified binary
+  asset sight-unseen.
 - `FamilyWindowShared/` — code shared by both targets: `APIClient.swift`
   (the two bearer-token endpoints + the session-based mint call),
   `KeychainStore.swift` (the shared-Keychain-access-group token store),
   `AppConfig.swift` (base URL, overridable for local testing), `Person.swift`,
-  `EventDate.swift`, `GoldenHourPalette.swift`.
+  `EventDate.swift`, `GoldenHourPalette.swift` (Golden Hour's full light/dark
+  token set, ported 1:1 from apps/web's styles.css — every colour is an
+  adaptive `UIColor`, so light/dark mode need no extra plumbing anywhere
+  that uses it).
 - `ShareSheetPreview/` — **QA-only**, not part of the shipped app. A third
   target that hosts the real `ShareSheetView`/`ShareSheetViewModel`/
   `PendingAttachment` sources (plain source sharing with `FamilyWindowShare`,
@@ -36,8 +51,17 @@ approach).
   SIMCTL_CHILD_FW_PREVIEW_USERNAME=kathryn \
   SIMCTL_CHILD_FW_PREVIEW_PASSWORD=kathryn-frame-2026 \
   SIMCTL_CHILD_FW_PREVIEW_AUTOSEND=1 \
+  SIMCTL_CHILD_FW_PREVIEW_SEARCH_TEXT='sam' \
+  SIMCTL_CHILD_FW_PREVIEW_PRESELECT='Alex,Olive' \
     xcrun simctl launch <device> uk.co.tuppernet.familywindow.sharepreview
   ```
+  `FW_PREVIEW_SEARCH_TEXT` and `FW_PREVIEW_PRESELECT` (comma-separated names)
+  pre-fill the search field / people selection on launch — the same reason
+  `FW_PREVIEW_AUTOSEND` exists: these states would otherwise need real
+  typing/tapping to reach. `FW_PREVIEW_SLOW_SEND=<seconds>` adds an
+  artificial per-photo delay before each upload — against a local API on
+  loopback, a real upload can complete in under a millisecond, too fast to
+  screenshot the "Sending…" state without it.
   Safe to delete entirely before a real App Store submission — nothing else
   depends on it, and it's never embedded in or archived with `FamilyWindow`.
 - `project.yml` — XcodeGen spec for all three targets. `scripts/mac-build.sh`

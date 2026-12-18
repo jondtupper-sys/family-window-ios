@@ -1,5 +1,9 @@
 import Foundation
 
+/// Big buttons for the most common relationships — ported from apps/web's PeoplePicker.tsx
+/// (`COMMON_RELATIONSHIPS`), same order, same list. Anything else goes through "Other…".
+let commonRelationships = ["granddaughter", "grandson", "daughter", "son", "wife", "son-in-law", "daughter-in-law", "friend"]
+
 @MainActor
 final class ShareSheetViewModel: ObservableObject {
     enum Stage: Equatable {
@@ -8,29 +12,45 @@ final class ShareSheetViewModel: ObservableObject {
         case ready
         case sending(progress: Double, index: Int, total: Int)
         case sent
-        case failed(String)
+        case failed
     }
 
     @Published var stage: Stage = .checkingToken
+    @Published private(set) var attachments: [PendingAttachment]
     @Published var knownPeople: [Person] = []
     @Published var searchText: String = ""
     @Published var selectedPeople: [Person] = []
     @Published var caption: String = ""
 
-    let attachments: [PendingAttachment]
+    // "+ Add 'Name'" inline flow — mirrors apps/web's addingNew/newName/newRelationship/
+    // customRelationship/showCustomRelationship state exactly.
+    @Published var isAddingNewPerson = false
+    @Published var newPersonName = ""
+    @Published var newPersonRelationship: String?
+    @Published var newPersonCustomRelationship = ""
+    @Published var showCustomRelationshipField = false
+
     private var token: KeychainStore.DeviceToken?
 
     init(attachments: [PendingAttachment]) {
         self.attachments = attachments
     }
 
-    /// "the recent-9 people grid plus search" (brief) — the API already orders
-    /// `known-people` most-recently-used first, so the first 9 IS the recent grid.
-    var recentPeople: [Person] { Array(knownPeople.prefix(9)) }
+    func removeAttachment(_ attachment: PendingAttachment) {
+        attachments.removeAll { $0.id == attachment.id }
+    }
 
-    var filteredPeople: [Person] {
-        guard !searchText.trimmingCharacters(in: .whitespaces).isEmpty else { return recentPeople }
-        return knownPeople.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    /// "the recent-9 people grid" (brief) when there's no search text; word-start search results
+    /// otherwise — never both at once, same as apps/web's PeoplePicker (`tilesToShow`).
+    var tilesToShow: [Person] {
+        if searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+            return Array(knownPeople.prefix(9))
+        }
+        return PeopleSearch.search(knownPeople, query: searchText)
+    }
+
+    var showAddOption: Bool {
+        !searchText.trimmingCharacters(in: .whitespaces).isEmpty && !PeopleSearch.hasExactNameMatch(knownPeople, query: searchText)
     }
 
     func start() async {
@@ -57,6 +77,43 @@ final class ShareSheetViewModel: ObservableObject {
         selectedPeople.contains { $0.id == person.id }
     }
 
+    func beginAddingNewPerson(prefillName: String) {
+        newPersonName = prefillName
+        newPersonRelationship = nil
+        newPersonCustomRelationship = ""
+        showCustomRelationshipField = false
+        isAddingNewPerson = true
+    }
+
+    func cancelAddingNewPerson() {
+        isAddingNewPerson = false
+    }
+
+    /// Adds the new person to the selection and to the locally-held known-people list (so they
+    /// show up immediately as a tile), same as apps/web's `confirmNewPerson` — they aren't
+    /// remembered server-side until this item is actually published, same as every other path
+    /// into the `people` table (see apps/api/src/content/people.ts).
+    func confirmNewPerson() {
+        let name = newPersonName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let relationship = showCustomRelationshipField ? newPersonCustomRelationship.trimmingCharacters(in: .whitespacesAndNewlines) : (newPersonRelationship ?? "")
+        let person = Person(name: name, relationship: relationship)
+        if !knownPeople.contains(where: { $0.id == person.id }) {
+            knownPeople.insert(person, at: 0)
+        }
+        if !isSelected(person) {
+            selectedPeople.append(person)
+        }
+        searchText = ""
+        isAddingNewPerson = false
+    }
+
+    /// QA-only: against a real device/API, an upload takes long enough to screenshot the
+    /// "Sending…" state without help; against a local sim on loopback it can complete in under
+    /// a millisecond, too fast to reliably catch. Set once from ShareSheetPreview via
+    /// FW_PREVIEW_SLOW_SEND; 0 (the real extension's permanent value) adds no delay at all.
+    static var debugPerItemDelay: TimeInterval = 0
+
     /// Uploads every attachment in turn (brief's "upload progress" is per-batch, not
     /// per-file — a multi-photo share reports progress as one running total across all of
     /// them). A failure on any item stops the batch and surfaces the error rather than
@@ -66,6 +123,9 @@ final class ShareSheetViewModel: ObservableObject {
         let total = attachments.count
         for (index, attachment) in attachments.enumerated() {
             stage = .sending(progress: 0, index: index, total: total)
+            if Self.debugPerItemDelay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(Self.debugPerItemDelay * 1_000_000_000))
+            }
             let meta = UploadMeta(
                 people: selectedPeople,
                 caption: caption,
@@ -86,19 +146,10 @@ final class ShareSheetViewModel: ObservableObject {
                     }
                 )
             } catch {
-                stage = .failed(Self.describe(error))
+                stage = .failed
                 return
             }
         }
         stage = .sent
-    }
-
-    private static func describe(_ error: Error) -> String {
-        if case let APIError.http(status, _) = error {
-            if status == 401 { return "Please open Family Window and sign in again." }
-            if status == 413 { return "That file is too large for the frame." }
-            return "The frame couldn't accept that (error \(status))."
-        }
-        return "Couldn't reach the frame. Check your connection and try again."
     }
 }

@@ -4,55 +4,73 @@ import UIKit
 /// The compact SwiftUI sheet the brief asks for: "the chosen photos as thumbnails", a
 /// "Who's in it?" people grid + search, an optional caption, then a big "Send to the frame"
 /// button -> upload progress -> "Sent ✓" -> closes. Golden Hour styling throughout
-/// (GoldenHourPalette.swift): terracotta/cream, large legible type.
+/// (GoldenHourPalette.swift, ported 1:1 from apps/web's styles.css — same hex values, light and
+/// dark), full height, edge-to-edge, content anchored to the top under a compact nav bar.
 struct ShareSheetView: View {
     @StateObject private var model: ShareSheetViewModel
     let onDone: () -> Void
     let onCancel: () -> Void
     let onOpenHostApp: () -> Void
-    /// QA-only: used solely by the ShareSheetPreview target (see its README section) to drive a
-    /// full send automatically, since that target exists specifically to exercise this screen
-    /// without the real Photos-app share-sheet interaction a Share Extension normally needs.
-    /// `nil` in the real extension — zero behaviour change there.
+    /// QA-only hooks, all used solely by the ShareSheetPreview target (see its README section)
+    /// to exercise states that would otherwise need real tapping/typing to reach — nil/empty in
+    /// the real extension, zero behaviour change there.
     var debugAutoSendAfter: TimeInterval? = nil
+    var debugPresetSearchText: String? = nil
+    var debugPresetSelectedNames: [String] = []
 
     init(
         attachments: [PendingAttachment],
         onDone: @escaping () -> Void,
         onCancel: @escaping () -> Void,
         onOpenHostApp: @escaping () -> Void,
-        debugAutoSendAfter: TimeInterval? = nil
+        debugAutoSendAfter: TimeInterval? = nil,
+        debugPresetSearchText: String? = nil,
+        debugPresetSelectedNames: [String] = []
     ) {
         _model = StateObject(wrappedValue: ShareSheetViewModel(attachments: attachments))
         self.onDone = onDone
         self.onCancel = onCancel
         self.onOpenHostApp = onOpenHostApp
         self.debugAutoSendAfter = debugAutoSendAfter
+        self.debugPresetSearchText = debugPresetSearchText
+        self.debugPresetSelectedNames = debugPresetSelectedNames
     }
 
     var body: some View {
-        ZStack {
-            GoldenHour.cream.ignoresSafeArea()
-            content
-        }
-        .task {
-            await model.start()
-            if let delay = debugAutoSendAfter, model.stage == .ready {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                await model.send()
+        content
+            // A ZStack whose background ignores the safe area but whose foreground content
+            // doesn't centres that foreground content in the full-screen bounding box by
+            // default — the bug behind the empty band above the nav bar in the first cut of
+            // this screen. Anchoring the frame to .top, on the content itself, is what actually
+            // pins it under the status bar instead.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(GoldenHour.bg.ignoresSafeArea())
+            .task {
+                await model.start()
+                if model.stage == .ready {
+                    if !debugPresetSelectedNames.isEmpty {
+                        model.selectedPeople = model.knownPeople.filter { debugPresetSelectedNames.contains($0.name) }
+                    }
+                    if let text = debugPresetSearchText {
+                        model.searchText = text
+                    }
+                }
+                if let delay = debugAutoSendAfter, model.stage == .ready {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    await model.send()
+                }
             }
-        }
-        .onChange(of: model.stage) { _, newValue in
-            if newValue == .sent {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { onDone() }
+            .onChange(of: model.stage) { _, newValue in
+                if newValue == .sent {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) { onDone() }
+                }
             }
-        }
     }
 
     @ViewBuilder private var content: some View {
         switch model.stage {
         case .checkingToken:
-            ProgressView().tint(GoldenHour.terracotta)
+            ProgressView().tint(GoldenHour.accent)
         case .notSignedIn:
             NotSignedInView(onOpenHostApp: onOpenHostApp, onCancel: onCancel)
         case .ready:
@@ -61,9 +79,34 @@ struct ShareSheetView: View {
             SendingView(progress: progress, index: index, total: total)
         case .sent:
             SentView()
-        case let .failed(message):
-            FailedView(message: message, onRetry: { Task { await model.send() } }, onCancel: onCancel)
+        case .failed:
+            FailedView(onRetry: { Task { await model.send() } }, onCancel: onCancel)
         }
+    }
+}
+
+/// Compact nav bar (Cancel · title), fixed height, a hairline below — not the default spacing a
+/// plain `HStack().padding()` gives, which read as too tall/loose next to a real nav bar.
+private struct ComposeNavBar: View {
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("Cancel", action: onCancel)
+                    .foregroundStyle(GoldenHour.accent)
+                Spacer()
+                Text("Share to the frame")
+                    .font(.headline)
+                    .foregroundStyle(GoldenHour.ink)
+                Spacer()
+                Color.clear.frame(width: 50) // balances "Cancel" so the title stays centred
+            }
+            .padding(.horizontal)
+            .frame(height: 44)
+            Divider()
+        }
+        .background(GoldenHour.card)
     }
 }
 
@@ -73,9 +116,10 @@ private struct NotSignedInView: View {
 
     var body: some View {
         VStack(spacing: 20) {
+            Spacer()
             Image(systemName: "person.crop.circle.badge.exclamationmark")
                 .font(.system(size: 48))
-                .foregroundStyle(GoldenHour.terracotta)
+                .foregroundStyle(GoldenHour.accent)
             Text("Open Family Window and sign in first")
                 .font(.title2.bold())
                 .foregroundStyle(GoldenHour.ink)
@@ -85,13 +129,14 @@ private struct NotSignedInView: View {
                     .font(.headline)
                     .frame(maxWidth: .infinity)
                     .padding()
-                    .background(GoldenHour.terracotta)
-                    .foregroundStyle(.white)
+                    .background(GoldenHour.accent)
+                    .foregroundStyle(GoldenHour.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
             }
             .padding(.horizontal, 32)
             Button("Cancel", action: onCancel)
-                .foregroundStyle(GoldenHour.terracottaDark)
+                .foregroundStyle(GoldenHour.accentDark)
+            Spacer()
         }
         .padding()
     }
@@ -101,35 +146,45 @@ private struct ReadySheet: View {
     @ObservedObject var model: ShareSheetViewModel
     let onCancel: () -> Void
     @FocusState private var captionFocused: Bool
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button("Cancel", action: onCancel)
-                    .foregroundStyle(GoldenHour.terracottaDark)
-                Spacer()
-                Text("Share to the frame")
-                    .font(.headline)
-                    .foregroundStyle(GoldenHour.ink)
-                Spacer()
-                Color.clear.frame(width: 50) // balances "Cancel" so the title stays centred
-            }
-            .padding()
+            ComposeNavBar(onCancel: onCancel)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    ThumbnailStrip(attachments: model.attachments)
+                    ThumbnailStrip(attachments: model.attachments, onRemove: model.removeAttachment)
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Who's in it?")
                             .font(.title3.bold())
                             .foregroundStyle(GoldenHour.ink)
-                        PeopleSearchField(text: $model.searchText)
-                        PeopleGrid(
-                            people: model.filteredPeople,
-                            isSelected: model.isSelected,
-                            onToggle: model.toggle
-                        )
+
+                        if model.isAddingNewPerson {
+                            AddNewPersonCard(model: model)
+                        } else {
+                            PeopleSearchField(text: $model.searchText)
+                                .focused($searchFocused)
+
+                            if !model.tilesToShow.isEmpty {
+                                PeopleGrid(people: model.tilesToShow, isSelected: model.isSelected, onToggle: model.toggle)
+                            } else if !model.searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+                                Text("No one matches yet.")
+                                    .foregroundStyle(GoldenHour.muted)
+                            }
+
+                            if model.showAddOption {
+                                Button {
+                                    searchFocused = false
+                                    model.beginAddingNewPerson(prefillName: model.searchText.trimmingCharacters(in: .whitespaces))
+                                } label: {
+                                    Text("+ Add \u{201C}\(model.searchText.trimmingCharacters(in: .whitespaces))\u{201D}")
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(GoldenHour.accent)
+                                }
+                            }
+                        }
                     }
                     .padding(.horizontal)
 
@@ -140,13 +195,14 @@ private struct ReadySheet: View {
                         TextField("Optional", text: $model.caption, axis: .vertical)
                             .focused($captionFocused)
                             .font(.title3)
+                            .foregroundStyle(GoldenHour.ink)
                             .padding(14)
-                            .background(Color.white)
+                            .background(GoldenHour.card)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                     .padding(.horizontal)
                 }
-                .padding(.bottom, 24)
+                .padding(.vertical, 16)
             }
 
             Button {
@@ -157,10 +213,11 @@ private struct ReadySheet: View {
                     .font(.title3.bold())
                     .frame(maxWidth: .infinity)
                     .padding()
-                    .background(GoldenHour.terracotta)
-                    .foregroundStyle(.white)
+                    .background(model.attachments.isEmpty ? GoldenHour.muted : GoldenHour.accent)
+                    .foregroundStyle(GoldenHour.onAccent)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
             }
+            .disabled(model.attachments.isEmpty)
             .padding()
         }
     }
@@ -168,12 +225,13 @@ private struct ReadySheet: View {
 
 private struct ThumbnailStrip: View {
     let attachments: [PendingAttachment]
+    let onRemove: (PendingAttachment) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 ForEach(attachments) { attachment in
-                    AttachmentThumbnail(attachment: attachment)
+                    AttachmentThumbnail(attachment: attachment, onRemove: { onRemove(attachment) })
                 }
             }
             .padding(.horizontal)
@@ -183,29 +241,39 @@ private struct ThumbnailStrip: View {
 
 private struct AttachmentThumbnail: View {
     let attachment: PendingAttachment
+    let onRemove: () -> Void
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color.white)
-                .frame(width: 88, height: 88)
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+        ZStack(alignment: .topTrailing) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(GoldenHour.card)
                     .frame(width: 88, height: 88)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-            } else {
-                Image(systemName: attachment.isVideo ? "video.fill" : "photo.fill")
-                    .foregroundStyle(GoldenHour.terracotta)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 88, height: 88)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Image(systemName: attachment.isVideo ? "video.fill" : "photo.fill")
+                        .foregroundStyle(GoldenHour.accent)
+                }
+                if attachment.isVideo {
+                    Image(systemName: "play.circle.fill")
+                        .foregroundStyle(.white)
+                        .shadow(radius: 2)
+                }
             }
-            if attachment.isVideo {
-                Image(systemName: "play.circle.fill")
-                    .foregroundStyle(.white)
-                    .shadow(radius: 2)
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.white, Color.black.opacity(0.55))
             }
+            .offset(x: 6, y: -6)
         }
+        .frame(width: 94, height: 94) // room for the ✕ badge to sit outside the 88pt thumbnail without clipping
         .task {
             if !attachment.isVideo, let data = try? Data(contentsOf: attachment.fileURL) {
                 image = UIImage(data: data)
@@ -219,17 +287,18 @@ private struct PeopleSearchField: View {
 
     var body: some View {
         HStack {
-            Image(systemName: "magnifyingglass").foregroundStyle(GoldenHour.terracottaDark)
-            TextField("Search people", text: $text)
+            Image(systemName: "magnifyingglass").foregroundStyle(GoldenHour.accentDark)
+            TextField("Find someone…", text: $text)
                 .font(.body)
+                .foregroundStyle(GoldenHour.ink)
             if !text.isEmpty {
                 Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.gray)
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(GoldenHour.muted)
                 }
             }
         }
         .padding(12)
-        .background(Color.white)
+        .background(GoldenHour.card)
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
@@ -239,34 +308,139 @@ private struct PeopleGrid: View {
     let isSelected: (Person) -> Bool
     let onToggle: (Person) -> Void
 
-    private let columns = [GridItem(.adaptive(minimum: 96), spacing: 10)]
+    private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
 
     var body: some View {
         LazyVGrid(columns: columns, spacing: 10) {
             ForEach(people) { person in
-                PersonChip(person: person, selected: isSelected(person)) { onToggle(person) }
+                PersonTile(person: person, selected: isSelected(person)) { onToggle(person) }
             }
         }
     }
 }
 
-private struct PersonChip: View {
+/// Mirrors apps/web's PersonTile (PeoplePicker.tsx) and its `.person-tile`/`.person-tile-
+/// selected` CSS exactly: a coloured initial avatar, name, relationship underneath, the whole
+/// tile filled accent-colour when selected (not just the avatar).
+private struct PersonTile: View {
     let person: Person
+    let selected: Bool
+    let action: () -> Void
+
+    private var initial: String {
+        String(person.name.trimmingCharacters(in: .whitespaces).first ?? "?").uppercased()
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                ZStack {
+                    Circle()
+                        .fill(GoldenHour.avatarColor(forNameSeed: person.name))
+                        .frame(width: 40, height: 40)
+                    Text(initial)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                Text(person.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.ink)
+                if !person.relationship.isEmpty {
+                    Text(person.relationship)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                        .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.muted)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .padding(.horizontal, 6)
+            .background(selected ? GoldenHour.accent : GoldenHour.surface2)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+    }
+}
+
+/// "+ Add 'Name'" inline flow, same shape as apps/web's addingNew card: a name field, the common-
+/// relationship quick buttons, "Other…" for a custom relationship, then Add/Cancel.
+private struct AddNewPersonCard: View {
+    @ObservedObject var model: ShareSheetViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Their name").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
+                TextField("e.g. Harper", text: $model.newPersonName)
+                    .padding(12)
+                    .background(GoldenHour.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            Text("How are they related to Dad?").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(commonRelationships, id: \.self) { rel in
+                    RelationshipButton(
+                        title: rel.prefix(1).uppercased() + rel.dropFirst(),
+                        selected: !model.showCustomRelationshipField && model.newPersonRelationship == rel
+                    ) {
+                        model.newPersonRelationship = rel
+                        model.showCustomRelationshipField = false
+                    }
+                }
+                RelationshipButton(title: "Other…", selected: model.showCustomRelationshipField) {
+                    model.showCustomRelationshipField = true
+                }
+            }
+
+            if model.showCustomRelationshipField {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Their relationship to Dad").font(.subheadline.weight(.semibold)).foregroundStyle(GoldenHour.ink)
+                    TextField("e.g. neighbour", text: $model.newPersonCustomRelationship)
+                        .padding(12)
+                        .background(GoldenHour.bg)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button("Add") { model.confirmNewPerson() }
+                    .font(.headline)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(model.newPersonName.trimmingCharacters(in: .whitespaces).isEmpty ? GoldenHour.muted : GoldenHour.accent)
+                    .foregroundStyle(GoldenHour.onAccent)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .disabled(model.newPersonName.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("Cancel") { model.cancelAddingNewPerson() }
+                    .font(.headline)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(GoldenHour.bg)
+                    .foregroundStyle(GoldenHour.ink)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding(16)
+        .background(GoldenHour.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+private struct RelationshipButton: View {
+    let title: String
     let selected: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(person.name)
-                .font(.system(size: 17, weight: .semibold))
-                .lineLimit(1)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 14)
+            Text(title)
+                .font(.callout.weight(.semibold))
                 .frame(maxWidth: .infinity)
-                .background(selected ? GoldenHour.terracotta : Color.white)
-                .foregroundStyle(selected ? .white : GoldenHour.ink)
-                .clipShape(Capsule())
-                .overlay(Capsule().strokeBorder(GoldenHour.terracotta.opacity(selected ? 0 : 0.4), lineWidth: 1.5))
+                .padding(.vertical, 10)
+                .background(selected ? GoldenHour.accent : GoldenHour.bg)
+                .foregroundStyle(selected ? GoldenHour.onAccent : GoldenHour.ink)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
         }
     }
 }
@@ -278,12 +452,14 @@ private struct SendingView: View {
 
     var body: some View {
         VStack(spacing: 20) {
+            Spacer()
             ProgressView(value: Double(index) + progress, total: Double(total))
-                .tint(GoldenHour.terracotta)
+                .tint(GoldenHour.accent)
                 .frame(width: 220)
             Text(total > 1 ? "Sending \(index + 1) of \(total)…" : "Sending…")
                 .font(.title3.bold())
                 .foregroundStyle(GoldenHour.ink)
+            Spacer()
         }
         .padding()
     }
@@ -292,28 +468,30 @@ private struct SendingView: View {
 private struct SentView: View {
     var body: some View {
         VStack(spacing: 16) {
+            Spacer()
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 56))
-                .foregroundStyle(GoldenHour.terracotta)
+                .foregroundStyle(GoldenHour.accent)
             Text("Sent ✓")
                 .font(.largeTitle.bold())
                 .foregroundStyle(GoldenHour.ink)
+            Spacer()
         }
         .padding()
     }
 }
 
 private struct FailedView: View {
-    let message: String
     let onRetry: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
         VStack(spacing: 20) {
-            Image(systemName: "exclamationmark.triangle.fill")
+            Spacer()
+            Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 44))
-                .foregroundStyle(GoldenHour.terracotta)
-            Text(message)
+                .foregroundStyle(GoldenHour.accent)
+            Text("Couldn't send — check your signal")
                 .font(.title3.bold())
                 .foregroundStyle(GoldenHour.ink)
                 .multilineTextAlignment(.center)
@@ -322,12 +500,13 @@ private struct FailedView: View {
                 .font(.headline)
                 .padding()
                 .frame(maxWidth: .infinity)
-                .background(GoldenHour.terracotta)
-                .foregroundStyle(.white)
+                .background(GoldenHour.accent)
+                .foregroundStyle(GoldenHour.onAccent)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal, 32)
             Button("Cancel", action: onCancel)
-                .foregroundStyle(GoldenHour.terracottaDark)
+                .foregroundStyle(GoldenHour.accentDark)
+            Spacer()
         }
         .padding()
     }

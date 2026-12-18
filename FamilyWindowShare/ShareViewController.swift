@@ -8,7 +8,7 @@ import UIKit
 final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(GoldenHour.cream)
+        view.backgroundColor = UIColor(GoldenHour.bg)
         Task { await loadAttachments() }
     }
 
