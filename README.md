@@ -9,10 +9,17 @@ approach).
 ## Layout
 
 - `FamilyWindow/` — the container app. `WebContainerView.swift` is the
-  WKWebView (pull-to-refresh, back/forward swipe gestures, safe areas).
-  `SignInBridge.swift` watches the web view's own cookie jar for the
-  `fw_session` cookie the web app sets on login, then mints a per-device
-  upload token (`POST /api/v1/me/app-tokens`) and stores it in the Keychain.
+  WKWebView (pull-to-refresh, back/forward swipe gestures, safe areas,
+  `isInspectable`, failure/recovery delegate methods, a ~10s load
+  watchdog). `WebDiagnostics.swift` forwards in-page JS errors to
+  `os_log`. `RootView.swift` wires the load-state machine: `SplashOverlayView.swift`
+  (terracotta + white glyph, fades on first paint or after 8s max,
+  respects Reduce Motion) and `LoadErrorView.swift` (the friendly
+  "Couldn't reach Family Window" + Try again screen) — see "Stuck brown
+  screen" below for why. `SignInBridge.swift` watches the web view's own
+  cookie jar for the `fw_session` cookie the web app sets on login, then
+  mints a per-device upload token (`POST /api/v1/me/app-tokens`) and
+  stores it in the Keychain.
 - `FamilyWindowShare/` — the Share Extension. `ShareViewController.swift` is
   the NSExtension entry point; `ShareSheetView.swift` +
   `ShareSheetViewModel.swift` are the actual compact SwiftUI sheet (Golden
@@ -99,10 +106,12 @@ SSH, which is why it's listed here rather than done by a worker.
 Under **Certificates, Identifiers & Profiles -> Identifiers**:
 
 1. Register App ID `uk.co.tuppernet.familywindow` (the container app).
-   Description: "Family Window". Capabilities: tick **App Groups** and
-   **Keychain Sharing**.
+   Description: "Family Window". Capabilities: tick **App Groups**,
+   **Keychain Sharing**, and **Associated Domains** (new — for Face ID; see
+   "Native Face ID" below).
 2. Register App ID `uk.co.tuppernet.familywindow.share` (the Share
-   Extension). Same two capabilities: **App Groups**, **Keychain Sharing**.
+   Extension). **App Groups** and **Keychain Sharing** only — no Associated
+   Domains; the extension never runs a WKWebView or calls WebAuthn.
 3. Under **Identifiers -> App Groups**, register
    `group.uk.co.tuppernet.familywindow`, then edit both App IDs above and
    assign them to this App Group (under each App ID's App Groups
@@ -153,8 +162,12 @@ there — it's current as of this task.
 4. Click each target in the project navigator (**FamilyWindow**, then
    **FamilyWindowShare**) -> **Signing & Capabilities** tab -> confirm
    **Team** shows your name/team (6R76F5N4M8) and there's no red error
-   banner. If step 1 registered the App Group a moment ago, you may need
-   to click the small refresh/retry icon next to the error once.
+   banner. If step 1 registered the App Group/Associated Domains a moment
+   ago, you may need to click the small refresh/retry icon next to the
+   error once (same "Try Again" as App Groups below — Associated Domains
+   doesn't need anything pre-registered in the portal the way an App Group
+   ID does, but Xcode still has to regenerate the provisioning profile to
+   pick up the new entitlement, and that step can need a manual nudge).
 5. Press **Run** (▶). First run on-device: iOS will refuse to launch until
    you trust the developer certificate — **Settings -> General -> VPN &
    Device Management** on the iPhone, tap your Apple ID under "Developer
@@ -186,6 +199,59 @@ there — it's current as of this task.
 5. If it instead says "Open Family Window and sign in first": step 1/2
    above didn't complete — open the app, confirm you're actually signed in
    (not just on the sign-in screen), and try Share again.
+
+### Native Face ID (needs one server-side change, not done by this worker)
+
+Passkeys (`navigator.credentials`/WebAuthn) only work inside a WKWebView
+when the app has the Associated Domains entitlement
+`webcredentials:family.tuppernet.co.uk` (added in project.yml — step 1
+above covers the portal side) **and** the server serves this exact file:
+
+```
+GET https://family.tuppernet.co.uk/.well-known/apple-app-site-association
+Content-Type: application/json
+(no redirect, publicly reachable, no auth required)
+
+{
+  "webcredentials": {
+    "apps": ["6R76F5N4M8.uk.co.tuppernet.familywindow"]
+  }
+}
+```
+
+Kept deliberately minimal — no `applinks` block, since nothing in this app
+currently needs family.tuppernet.co.uk links to open it (the container app
+already shows the same content in its own WKWebView regardless); add one
+later if that changes. This worker did not add this route — it's server-
+side, in `../family-window`, which another worker owns; the Driver is
+routing it there.
+
+**Once that route exists:** the existing PWA passkey flow (the Face ID
+button and the automatic/conditional attempt on open, `apps/web/src/
+screens/SignIn.tsx`) should work inside the app exactly as it does in
+Safari, using the same passkeys — nothing else in the web app needs to
+change for this.
+
+**WKWebView caveats:**
+- iOS fetches and validates the AASA asynchronously (not on every launch,
+  and not blocking) — if Face ID still doesn't work the very first time
+  you try it right after the route goes live, waiting a minute or two, or
+  a device restart, is normal and expected, not a sign of a further bug.
+- Unlike the App Group, nothing needs pre-registering in the Developer
+  Portal for Associated Domains itself — just the capability ticked
+  (step 1) and a provisioning profile that includes it (automatic signing
+  handles this; click the Signing & Capabilities refresh/retry icon once
+  if it doesn't pick it up immediately, same as the App Groups note in
+  step 3).
+- This worker confirmed the brown-screen bug (below) is **not** caused by
+  the auto-Face-ID attempt hanging without this entitlement — on a brand
+  new install there's no remembered passkey yet
+  (`apps/web/src/lib/passkeyDevice.ts`'s `getRememberedPasskeyCredentialId`
+  returns null), so `SignIn.tsx`'s automatic attempt never runs at all on
+  first launch, and the sign-in form itself already renders before that
+  effect fires regardless. Once Jon actually sets up a passkey, the AASA
+  route above is what makes the automatic attempt behave like Safari
+  instead of silently failing.
 
 ### 5. Archive, upload to App Store Connect, invite testers
 
@@ -221,6 +287,60 @@ there — it's current as of this task.
      not the full App Store review) before testers can install.
 6. Kath/Sarah/Sacha install the **TestFlight** app from the App Store, open
    the invite link/email, and install Family Window through it.
+
+## Stuck brown screen on Jon's real device (investigated 2026-12-18)
+
+Jon built and ran the container app on his real iPhone and got a plain
+brown background with nothing rendering (`#201a14` — the PWA's own
+dark-mode first-paint colour, meaning the HTML shell loaded and painted,
+but the React app never rendered on top of it).
+
+**Could not reproduce in the Simulator**, in either light or dark
+appearance, against the real production origin, with the code exactly as
+Jon ran it *or* with every fix below already applied. Checked, and ruled
+out as the cause:
+- Production's served bundle, headers and CSP (`curl -I` against the real
+  `/assets/*.js`/`.css`, correct `Content-Type`, nothing WKWebView-hostile
+  in the CSP — `script-src 'self'`, `connect-src 'self'`, same-origin
+  throughout).
+- The automatic Face ID attempt hanging without the Associated Domains
+  entitlement (see "Native Face ID" above) — ruled out specifically: it
+  can't even start on a fresh install (no remembered passkey yet), and the
+  sign-in form already renders before that effect runs regardless of its
+  outcome.
+
+This points at something specific to Jon's actual device/network/
+provisioning state that the Simulator's environment doesn't share
+(real cellular/Wi-Fi path, a content-filtering profile, Low Data Mode,
+or similar) rather than a defect in the app or the web bundle that would
+affect every install. **No web-app-side fix was identified or requested**
+— nothing in `apps/web` needs to change for this.
+
+**What was shipped regardless, since "stuck forever with zero diagnostics"
+was itself the real bug, independent of root cause:**
+- `WebDiagnostics.swift` + `WebContainerView.swift`: `webView.isInspectable
+  = true` (iOS 16.4+, lets Safari's Web Inspector attach directly — Develop
+  menu, Mac + phone on the same network/cable) and a `WKUserScript` that
+  forwards `window.onerror`, `unhandledrejection` and `console.error` to
+  `os_log`, readable over SSH with no device interaction:
+  ```
+  xcrun simctl spawn booted log stream --level debug --predicate 'subsystem == "uk.co.tuppernet.familywindow"'
+  ```
+  (swap `simctl spawn booted` for the Console app, filtered to the same
+  subsystem, against a real device.)
+- `didFailProvisionalNavigation`/`didFail`/`webViewWebContentProcessDidTerminate`
+  now all log via `os_log` and recover: a content-process termination
+  reloads automatically; a real failure or a ~10s watchdog (nothing
+  reached `didFinish`) now shows a friendly native error screen
+  (`LoadErrorView.swift`, "Couldn't reach Family Window" + Try again)
+  instead of silently hanging forever.
+- **If this recurs on Jon's phone with this build installed**: it will no
+  longer be a silent blank screen — either the error screen appears within
+  ~10s, or (if the page truly never finishes) the splash itself sits for
+  up to 8s and then the same error screen. Either way, `os_log` will have
+  the real JS/navigation error, readable via Console.app with the phone
+  connected, or Safari's Develop menu (`isInspectable`) for the actual
+  browser console.
 
 ## Risks / known limits
 

@@ -37,8 +37,14 @@ targets:
         # prefix is only otherwise known to the build system, not to Swift source. Xcode
         # substitutes the real value in at build time, same mechanism as DEVELOPMENT_TEAM itself.
         AppIdentifierPrefix: $(AppIdentifierPrefix)
+        # Terracotta (#b85a24, matching the app icon) + a centred white photo-frame glyph —
+        # Jon's ask, "a short launch screen". UIKit's own launch-screen mechanism can only show a
+        # static colour/image (no code runs yet), so this is background colour only; the glyph +
+        # "Family Window" title + the fade-out are the SwiftUI SplashOverlayView that takes over
+        # within a frame or two (RootView.swift) — same background colour on both layers, so the
+        # handoff has no visible seam.
         UILaunchScreen:
-          UIColorName: AccentColor
+          UIColorName: LaunchBackground
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -67,11 +73,21 @@ targets:
           - group.uk.co.tuppernet.familywindow
         keychain-access-groups:
           - $(AppIdentifierPrefix)uk.co.tuppernet.familywindow
+        # Required for navigator.credentials (passkeys) to work at all inside this WKWebView —
+        # without it, WebAuthn calls from family.tuppernet.co.uk fail/are refused by WebKit
+        # regardless of anything the web app does. The matching
+        # /.well-known/apple-app-site-association the server must serve is in this worker's
+        # report, not committed here (server-side, another worker's repo). Container app only —
+        # the Share Extension never runs a WKWebView or calls WebAuthn, so it gets no entitlement.
+        com.apple.developer.associated-domains:
+          - webcredentials:family.tuppernet.co.uk
     attributes:
       SystemCapabilities:
         com.apple.ApplicationGroups.iOS:
           enabled: true
         com.apple.Keychain:
+          enabled: true
+        com.apple.AssociatedDomains:
           enabled: true
     settings:
       base:
