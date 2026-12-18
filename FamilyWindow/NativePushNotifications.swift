@@ -33,12 +33,18 @@ enum NativePushNotifications {
 
     private static func requestPermission() {
         UserDefaults.standard.set(true, forKey: hasRequestedKey)
+        // `log` is captured into a local here, on this MainActor-isolated call site, rather than
+        // referenced from inside the completion closure below — that closure is `@Sendable` and
+        // non-isolated, so accessing the MainActor-isolated static property `log` directly from
+        // it is a compiler warning (main-actor isolation can't be proven at that call site, even
+        // though `Logger` itself is just a plain Sendable value).
+        let logger = log
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             if let error {
-                log.error("requestAuthorization failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("requestAuthorization failed: \(error.localizedDescription, privacy: .public)")
             }
             guard granted else {
-                log.notice("push permission denied")
+                logger.notice("push permission denied")
                 return
             }
             Task { @MainActor in UIApplication.shared.registerForRemoteNotifications() }
