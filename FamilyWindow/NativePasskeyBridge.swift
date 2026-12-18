@@ -25,16 +25,20 @@ import WebKit
 ///     Native calls back `window.FamilyWindowNativeRegisterResult({ok:true, credentialId})` or
 ///     `{ok:false, code, detail})` (`code` adds `already_registered`) — a SEPARATE callback from FamilyWindowNativeResult, since that one
 ///     is wired to SignIn.tsx's 20s-timeout state machine, not Profile -> Security's.
-///   - **Photo picker**: the page posts `{type:'pickPhotos', max:N, append:bool}`. Native
-///     presents PHPickerViewController and calls back
-///     `window.FamilyWindowNativePicked({type:'pickedPhotos', items:[...], cancelled:bool})`
-///     (NativePhotoPicker.swift / WebContainerView.Coordinator.runPhotoPicker). Each item is
-///     `{url, name, mime, takenAt?, lat?, lon?}`, where `url` is a `fwnative://picked/<id>` URL
-///     the page can `fetch()`, and `takenAt` (when present) is day-precision —
-///     `{precision:'day', year, month, day}`, matching the web's own EventDate shape.
+///   - **Photo picker**: the page posts `{type:'pickPhotos', max:N, append:bool}` (max clamped
+///     to 1...20). Native presents PHPickerViewController (ordered selection) and calls back
+///     `window.FamilyWindowNativePicked({type:'pickedPhotos', items:[...], cancelled:bool,
+///     failed:N})` (NativePhotoPicker.swift / WebContainerView.Coordinator.runPhotoPicker). Each
+///     item is `{url, name, mime, size, isVideo, takenAt?, lat?, lon?}`, in selection order, where
+///     `url` is a `fwnative://picked/<id>` URL the page can `fetch()` (needs `fwnative:` in the
+///     CSP's connect-src) and `takenAt` (when present) is day-precision —
+///     `{precision:'day', year, month, day}`, matching the web's own EventDate shape. `append:false`
+///     frees the previous pick's files; `append:true` keeps them reachable.
 ///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
 ///     permission prompt native already shows automatically right after a successful sign-in
 ///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.
+///     A tapped notification calls `window.FamilyWindowNativeOpenItem({itemId})` once the page
+///     has rendered; if the page doesn't define it, native loads `/?item=<itemId>` instead.
 enum NativePasskeyBridge {
     static let bridgeScript: WKUserScript = {
         // The confirmation line reuses the existing fwDiagnostics handler (not a new concept) —

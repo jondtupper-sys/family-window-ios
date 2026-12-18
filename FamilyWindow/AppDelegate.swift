@@ -7,6 +7,7 @@ import UserNotifications
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        NativePushNotifications.refreshRegistrationAtLaunch()
         return true
     }
 
@@ -38,7 +39,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         if let itemId = response.notification.request.content.userInfo["itemId"] as? String {
-            OpenItemNotification.post(itemId: itemId)
+            Task { @MainActor in OpenItemNotification.post(itemId: itemId) }
         }
         completionHandler()
     }

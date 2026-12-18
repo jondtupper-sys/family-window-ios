@@ -107,8 +107,10 @@ Under **Certificates, Identifiers & Profiles -> Identifiers**:
 
 1. Register App ID `uk.co.tuppernet.familywindow` (the container app).
    Description: "Family Window". Capabilities: tick **App Groups**,
-   **Keychain Sharing**, and **Associated Domains** (new — for Face ID; see
-   "Native Face ID" below).
+   **Keychain Sharing**, **Associated Domains** (for Face ID; see
+   "Native Face ID" below) and **Push Notifications** (native push — Xcode's
+   automatic signing normally ticks this itself on the next Run, because the
+   app declares `aps-environment`).
 2. Register App ID `uk.co.tuppernet.familywindow.share` (the Share
    Extension). **App Groups** and **Keychain Sharing** only — no Associated
    Domains; the extension never runs a WKWebView or calls WebAuthn.
@@ -885,6 +887,45 @@ ssh root@192.168.111.232 'journalctl -u fw-api -o cat | grep fw-app-diag'
 ```
 
 Each line carries `launchId`, `reason`, `firstLaunchAfterInstall`, `model`, `os` and `entries`.
+
+## Native photo picker + native push (APNs) (2026-12-18)
+
+Finishes the WIP in 89f06c4/99a4003. **Native side is complete; both features need worker 504's
+web/API half** (contracts below, also in NativePasskeyBridge.swift's header).
+
+### Photo picker
+- `pickPhotos` -> `PHPickerViewController` (no Photos permission prompt; it runs out of process),
+  images + videos, **ordered** selection (`config.selection = .ordered`: numbered badges, and
+  results come back in tap order — not the default, contrary to the WIP comment), max clamped to
+  1...20. Each file is copied out inside `loadFileRepresentation`'s handler (ItemProviderFileCopy),
+  EXIF day + GPS read on-device (PhotoExif), then registered with `NativeFileSchemeHandler`.
+- `fwnative://picked/<id>` (PickedFileScheme builds and parses it; NativeFileSchemeHandler and
+  PickedFileScheme now live in FamilyWindowShared so the unit tests compile them): served as an
+  `HTTPURLResponse` 200 with `Content-Type`, `Content-Length`, `Access-Control-Allow-Origin: *`,
+  streamed in 1MB chunks read off the main thread (the WIP read whole files into memory on the
+  main thread); a stopped task is never touched again; a read error fails the fetch rather than
+  truncating it. Items that couldn't be copied are counted in `failed`.
+- **Verified**: 7 new unit tests (`NativeFileSchemeHandlerTests`: byte-exact 2MB+ multi-chunk
+  stream, headers, unknown id, stop mid-stream, clearAll). Simulator, real WKWebView page fetching
+  `fwnative://picked/debug-picked` (Debug-only hook `SIMCTL_CHILD_FW_DEBUG_PICKED_BYTES=<n>`):
+  with `connect-src 'self' fwnative:` -> `fetch-ok status=200 size=3500000 type=image/jpeg`; with
+  today's production `connect-src 'self'` -> `TypeError: Load failed`. So the CSP change is
+  required. The test page was http://127.0.0.1 — the https production origin wasn't exercised.
+  The picker UI itself needs real taps and wasn't driven.
+
+### Push (APNs)
+- Permission is asked once, right after the first real sign-in (unchanged decision), or on the
+  page's `{type:'enableNotifications'}`. **New**: `registerForRemoteNotifications` on every
+  launch when already authorised (tokens change; the WIP registered only once), the latest token
+  is re-sent after every sign-in (one that arrived while signed out is no longer lost), and a tap
+  that cold-launches the app is held (`OpenItemNotification.pendingItemId`) until the page has
+  rendered, then opened via `window.FamilyWindowNativeOpenItem({itemId})` (fallback: load
+  `/?item=<id>`).
+- `aps-environment` is now `$(APS_ENVIRONMENT)`: `development` for Debug, `production` for
+  Release/Archive/TestFlight (confirmed in the processed .xcent of a Debug and a Release build).
+  The app reports the matching `environment` (`sandbox`/`production`) with its token.
+- Token POST: `POST /api/v1/me/apns-tokens` with the web view's session cookie + CSRF token
+  (CurrentSession.swift).
 
 ## Risks / known limits
 

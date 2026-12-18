@@ -91,11 +91,27 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         @objc private func handleOpenItemNotification(_ notification: Notification) {
-            guard let itemId = notification.userInfo?["itemId"] as? String else { return }
+            // Before the first render the page can't act on it yet — markRendered picks it up.
+            guard hasRenderedOnce, let itemId = OpenItemNotification.takePending() else { return }
+            Task { await openItem(itemId) }
+        }
+
+        /// Brief: "On a notification tap, open the item... navigate the web view to the viewer
+        /// route." Preferred: `window.FamilyWindowNativeOpenItem({itemId})` (504's web side),
+        /// which opens the viewer in place with no reload. A web build without it gets a full
+        /// load of `/?item=<id>` instead.
+        private func openItem(_ itemId: String) async {
+            LaunchPhaseLog.mark("open-item-from-push")
+            guard let webView,
+                  let data = try? JSONSerialization.data(withJSONObject: ["itemId": itemId]),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            let js = "typeof window.FamilyWindowNativeOpenItem === 'function' ? (window.FamilyWindowNativeOpenItem(\(json)), true) : false"
+            let handled = (try? await webView.evaluateJavaScript(js)) as? Bool ?? false
+            guard !handled else { return }
             var components = URLComponents(url: AppConfig.baseURL, resolvingAgainstBaseURL: false)
             components?.queryItems = [URLQueryItem(name: "item", value: itemId)]
-            guard let url = components?.url else { return }
-            webView?.load(URLRequest(url: url))
+            if let url = components?.url { webView.load(URLRequest(url: url)) }
         }
 
         // MARK: - Web view lifecycle
@@ -248,6 +264,9 @@ struct WebContainerView: UIViewRepresentable {
             watchdog?.cancel()
             LaunchPhaseLog.mark("app-rendered", detail)
             onPageReady()
+            if let itemId = OpenItemNotification.takePending() {
+                Task { await openItem(itemId) }
+            }
         }
 
         @objc func handleRefresh(_ sender: UIRefreshControl) {
@@ -363,14 +382,17 @@ struct WebContainerView: UIViewRepresentable {
             switch outcome {
             case .cancelled:
                 await reportPickedPhotos(items: [], cancelled: true)
-            case .picked(let pickedItems):
+            case .picked(let pickedItems, let failedCount):
                 var payloadItems: [[String: Any]] = []
                 for item in pickedItems {
+                    guard let url = PickedFileScheme.url(scheme: NativeFileSchemeHandler.scheme, id: item.id) else { continue }
                     NativeFileSchemeHandler.shared.register(id: item.id, fileURL: item.fileURL, mime: item.mime)
                     var payload: [String: Any] = [
-                        "url": "\(NativeFileSchemeHandler.scheme)://picked/\(item.id)",
+                        "url": url.absoluteString,
                         "name": item.name,
                         "mime": item.mime,
+                        "size": item.size,
+                        "isVideo": item.isVideo,
                     ]
                     // Matches the web's own EventDate shape (apps/web/src/screens/wizard/readPhotoExif.ts:
                     // `{ precision: 'day', year, month, day }`), day-precision only — never a full
@@ -382,12 +404,12 @@ struct WebContainerView: UIViewRepresentable {
                     if let lon = item.lon { payload["lon"] = lon }
                     payloadItems.append(payload)
                 }
-                await reportPickedPhotos(items: payloadItems, cancelled: false)
+                await reportPickedPhotos(items: payloadItems, cancelled: false, failedCount: failedCount)
             }
         }
 
-        private func reportPickedPhotos(items: [[String: Any]], cancelled: Bool) async {
-            let payload: [String: Any] = ["type": "pickedPhotos", "items": items, "cancelled": cancelled]
+        private func reportPickedPhotos(items: [[String: Any]], cancelled: Bool, failedCount: Int = 0) async {
+            let payload: [String: Any] = ["type": "pickedPhotos", "items": items, "cancelled": cancelled, "failed": failedCount]
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
                   let json = String(data: data, encoding: .utf8)
             else { return }

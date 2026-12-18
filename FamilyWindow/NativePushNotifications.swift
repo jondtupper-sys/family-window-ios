@@ -23,8 +23,33 @@ enum NativePushNotifications {
     /// wired to this same underlying call (`requestPermissionExplicitly`), so 504 can add a
     /// friendlier in-app pre-prompt later with zero native change.
     static func requestPermissionAfterSignIn() {
-        guard !UserDefaults.standard.bool(forKey: hasRequestedKey) else { return }
+        guard !UserDefaults.standard.bool(forKey: hasRequestedKey) else {
+            // Already asked on an earlier sign-in: a token that arrived while signed out (or
+            // whose upload failed) goes up now that there's a session again.
+            submitLatestTokenIfAny()
+            return
+        }
         requestPermission()
+    }
+
+    /// The most recent APNs token this launch, kept so it can be (re)submitted once a session
+    /// exists — APNs can hand it over before anyone has signed in.
+    private static var latestTokenHex: String?
+
+    /// Apple: call registerForRemoteNotifications on *every* launch — the token can change
+    /// (restore, reinstall, OS update), and the first version only ever registered once, right
+    /// after the permission prompt, so a changed token was never sent again. Cheap and silent:
+    /// it never prompts, and does nothing unless permission was already granted.
+    static func refreshRegistrationAtLaunch() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            Task { @MainActor in UIApplication.shared.registerForRemoteNotifications() }
+        }
+    }
+
+    private static func submitLatestTokenIfAny() {
+        guard let latestTokenHex else { return }
+        Task { await submit(deviceTokenHex: latestTokenHex) }
     }
 
     static func requestPermissionExplicitly() {
@@ -54,6 +79,7 @@ enum NativePushNotifications {
     /// Called from AppDelegate once APNs hands back a real device token.
     static func didRegister(deviceToken: Data) {
         let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        latestTokenHex = hex
         Task { await submit(deviceTokenHex: hex) }
     }
 

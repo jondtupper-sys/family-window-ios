@@ -26,6 +26,19 @@ struct FamilyWindowApp: App {
         if let override = ProcessInfo.processInfo.environment["FW_API_BASE_URL"], let url = URL(string: override) {
             AppConfig.setBaseURLOverride(url)
         }
+        #if DEBUG
+        // QA-only (Debug builds, simulator): `SIMCTL_CHILD_FW_DEBUG_PICKED_BYTES=<n>` registers a
+        // generated n-byte file as fwnative://picked/debug-picked, so a test page can prove the
+        // page-side fetch() path (CSP, CORS, chunked streaming) without the real PHPicker taps
+        // that can't be driven headlessly. See README "Native photo picker".
+        if let raw = ProcessInfo.processInfo.environment["FW_DEBUG_PICKED_BYTES"], let bytes = Int(raw), bytes > 0 {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("debug-picked.jpg")
+            let data = Data((0 ..< bytes).map { UInt8(truncatingIfNeeded: $0) })
+            if (try? data.write(to: url)) != nil {
+                NativeFileSchemeHandler.shared.register(id: "debug-picked", fileURL: url, mime: "image/jpeg")
+            }
+        }
+        #endif
     }
 
     var body: some Scene {

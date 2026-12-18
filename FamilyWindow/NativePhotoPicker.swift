@@ -14,24 +14,34 @@ final class NativePhotoPicker: NSObject {
         var name: String
         var mime: String
         var isVideo: Bool
+        var size: Int
         var eventDate: EventDate
         var lat: Double?
         var lon: Double?
     }
 
     enum Outcome {
-        case picked([PickedItem])
+        /// `failedCount`: chosen items that couldn't be copied out (e.g. an iCloud-only original
+        /// that failed to download) — reported to the page so it can say so, never silently lost.
+        case picked([PickedItem], failedCount: Int)
         case cancelled
+    }
+
+    /// The page asks for `max`; PHPicker needs >= 1 (0 means "unlimited"), and the web's share
+    /// flow takes at most 20 at once (the Share Extension's own activation limit).
+    static func clampedLimit(_ requested: Int) -> Int {
+        min(max(requested, 1), 20)
     }
 
     private var continuation: CheckedContinuation<Outcome, Never>?
 
     func present(max: Int, from presenter: UIViewController) async -> Outcome {
         var config = PHPickerConfiguration(photoLibrary: .shared())
-        config.selectionLimit = max
+        config.selectionLimit = Self.clampedLimit(max)
         config.filter = .any(of: [.images, .videos])
-        // Ordered-selection numbering is PHPickerViewController's own default behaviour for any
-        // selectionLimit != 1 — no extra configuration needed to get it.
+        // Numbered badges in tap order, and results returned in that same order — not the
+        // default (`.default` shows plain checkmarks); the share flow keeps this order.
+        config.selection = .ordered
 
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = self
@@ -63,12 +73,14 @@ final class NativePhotoPicker: NSObject {
             lon = exif.lon
         }
 
+        let size = ((try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber)?.intValue ?? 0
         return PickedItem(
             id: UUID().uuidString,
             fileURL: fileURL,
             name: fileURL.lastPathComponent,
             mime: mime,
             isVideo: isVideo,
+            size: size,
             eventDate: eventDate,
             lat: lat,
             lon: lon
@@ -86,12 +98,15 @@ extension NativePhotoPicker: PHPickerViewControllerDelegate {
                 return
             }
             var items: [PickedItem] = []
+            var failed = 0
             for result in results {
                 if let item = await Self.load(result: result) {
                     items.append(item)
+                } else {
+                    failed += 1
                 }
             }
-            self.continuation?.resume(returning: .picked(items))
+            self.continuation?.resume(returning: .picked(items, failedCount: failed))
             self.continuation = nil
         }
     }

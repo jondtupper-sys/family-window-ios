@@ -87,14 +87,15 @@ targets:
         # the Share Extension never runs a WKWebView or calls WebAuthn, so it gets no entitlement.
         com.apple.developer.associated-domains:
           - webcredentials:family.tuppernet.co.uk
-        # Debug/simulator builds are always sandbox-signed (matches
-        # NativePushNotifications.environment's own #if DEBUG check) — Release/App Store
-        # archives need this flipped to "production", same as every other app. Declared here,
+        # Debug builds sign "development" (sandbox APNs), Release/Archive/TestFlight sign
+        # "production" — the APS_ENVIRONMENT build setting below, per configuration, matching
+        # NativePushNotifications.environment's own #if DEBUG check, so an archive never ships a
+        # sandbox entitlement that would make every production push fail. Declared here,
         # not left for Xcode's "Signing & Capabilities" checkbox to write, because XcodeGen
         # overwrites `properties:`-less entitlements files with an empty <dict/> on every
         # `xcodegen generate` (confirmed live in the sibling lcars-ios project, project.yml) —
         # without this key present, a regenerate would silently delete it.
-        aps-environment: development
+        aps-environment: $(APS_ENVIRONMENT)
     attributes:
       SystemCapabilities:
         com.apple.ApplicationGroups.iOS:
@@ -109,6 +110,11 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow
         TARGETED_DEVICE_FAMILY: "1,2"
+      configs:
+        Debug:
+          APS_ENVIRONMENT: development
+        Release:
+          APS_ENVIRONMENT: production
     dependencies:
       - target: FamilyWindowShare
         embed: true
