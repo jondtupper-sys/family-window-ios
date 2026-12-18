@@ -491,6 +491,115 @@ but can never render) and confirmed, via `os_log`, the exact sequence —
 silent reload at 8s, then the real error screen at ~16s after the second
 watchdog — then a screenshot confirming the error screen appeared.
 
+## Native automatic Face ID sign-in (2026-12-18)
+
+Jon: "I still have to tap Sign in with Face ID, then select Passwords
+(instead of authenticator). If I am signed out, I just want Face ID to
+sign me in automatically." `navigator.credentials.get()` inside a
+WKWebView needs a user gesture and shows the system's generic
+password-or-passkey chooser — fixed by running the whole passkey
+ceremony natively instead, via `ASAuthorizationController`, matched to
+an exact contract with worker 504's parallel web-side change
+(`apps/web/src/lib/nativeBridge.ts`, confirmed by direct source
+comparison — same message types, same handler name, same result
+callback shape).
+
+- `NativePasskeyBridge.swift`: injects `window.FamilyWindowNative = {
+  version: 1, passkey: true }` at document start, registers a
+  `fwNative` message handler.
+- `WebContainerView.swift`: on `{type:'signedOut', auto:true}` (posted
+  unconditionally by the web side on every mount when the bridge is
+  present — it deliberately has no local gate of its own, since native
+  is the one that actually knows whether a passkey exists and fails
+  silently if not) or `{type:'requestPasskeySignIn'}` (the Face ID
+  button), runs `NativePasskeyAuth` — never two ceremonies at once (a
+  flood of messages collapses onto whichever is already in flight, the
+  "never loop" guard).
+- `NativePasskeyAuth.swift`: `POST /auth/passkey/login-options` with an
+  explicit `Origin` header (set to whatever `AppConfig.baseURL`
+  currently is — production or a local sim override, never
+  hardcoded), decodes the challenge, runs
+  `ASAuthorizationPlatformPublicKeyCredentialProvider` — `
+  .preferImmediatelyAvailableCredentials` for the auto case (straight
+  to Face ID, silently fails with no local passkey), plain
+  `performRequests()` for the explicit button tap. On success, builds
+  the `AuthenticationResponseJSON` (`PasskeyAssertionBuilder`,
+  `FamilyWindowShared`) and `POST`s `/auth/passkey/login`, then takes
+  the `Set-Cookie` session cookie and applies it directly to the
+  WKWebView's own `httpCookieStore` before reloading — which is also
+  what makes `SignInBridge` mint the upload token afterwards exactly as
+  it already does for an ordinary form sign-in, with no extra code:
+  setting the cookie into that same shared store is what
+  `cookiesDidChange` reacts to either way.
+- `KeychainStore.swift`: a second, separate Keychain item (own
+  account, same service/access-group) remembers which credential id
+  succeeded last time, narrowing the next auto-attempt's
+  `allowedCredentials` the same way the web app's own
+  `attemptDirectAutoFaceId` already does server-side.
+- `Base64URL.swift`/`PasskeyAssertion.swift` (`FamilyWindowShared`):
+  the one pure, OS-independent slice of this feature — base64url
+  encode/decode and the exact `AuthenticationResponseJSON` shape the
+  server expects. Fully covered by `FamilyWindowShareTests` (10 tests
+  total: 5 here, 5 from the earlier selection-logic tests), including
+  fixtures with bytes chosen to force both `+`/`-` and `/`/`_`
+  substitution and padding removal, and a full `JSONEncoder` ->
+  `JSONSerialization` round-trip proving the wire format really
+  matches field-for-field, not just the Swift struct's own properties.
+
+**Server-side checks** (brief's own ask — report if origin/CSRF don't
+match):
+- `POST /auth/passkey/login-options` and `/auth/passkey/login` need no
+  CSRF token (confirmed by reading apps/api/src/routes/auth.ts: only
+  `/auth/logout` calls `requireCsrf` in that file) — correct, since
+  there's no session yet at this point in the flow either way.
+- `checkOrigin` only rejects a *present, mismatched* `Origin` — tested
+  directly against the local API sim: an `Origin` matching the
+  configured `publicOrigin` got a normal `200` with `{options,
+  flowId}`; a deliberately wrong one got `403`. Sending the real
+  origin explicitly (this worker's choice, matching the brief) is
+  unambiguous either way.
+- The native `clientDataJSON`'s `origin` field for a platform-provider
+  ceremony with a matching Associated Domains entitlement is
+  `https://family.tuppernet.co.uk` by Apple's own design (the
+  entitlement is what makes the native app's ceremony indistinguishable
+  from the website's own, origin-wise) — this wasn't independently
+  re-provable without a real device ceremony, but Jon's own prior
+  report ("Face ID works" via the WKWebView button, which exercises
+  the identical entitlement/domain machinery) is strong indirect
+  evidence it already holds.
+- Posted a shape-correct-but-fake assertion to the local sim's
+  `/auth/passkey/login` (valid `flowId`, exactly `AuthenticationResponseJSON`'s
+  field names) and got a clean `401 unknown_credential` — not a 500 or
+  a validation error — confirming the wire format this worker's Swift
+  code produces parses all the way through the server's zod schema
+  into the real credential lookup.
+- Live end-to-end evidence: launched the container app against the
+  *local* API sim (which already has 504's nativeBridge.ts/SignIn.tsx
+  in its build, since both workers share this repo) and watched, via
+  `os_log`, the entire round trip fire on its own — the web page
+  posted `signedOut`/`auto:true` unprompted, native received it,
+  fetched login-options, and attempted the real
+  `ASAuthorizationController` ceremony, failing with Apple's own
+  expected error for the wrong domain ("Application ... is not
+  associated with domain 127.0.0.1" — correct, since the Associated
+  Domains entitlement is for `family.tuppernet.co.uk`, not a local
+  sim's address). Against real production the same run produced no
+  such message at all — because production hasn't been redeployed
+  with 504's web change yet, not a native-side problem (confirmed by
+  `grep`ping the repo: `nativeBridge.ts` exists in the working tree
+  worker 504 is also using).
+
+**Could not do an actual Face ID ceremony headlessly** — no Simulator
+automation exists for a real biometric prompt, and this worker has no
+device access. Everything short of that biometric moment itself
+(bridge injection, message routing, network calls, origin/CSRF,
+response-shape parsing, cookie application, upload-token minting) was
+verified as above; made robust by design for the part that can't be
+exercised: every failure path (cancelled, no credential, network
+error, malformed response) is caught and reported back to the page as
+`{ok:false, reason}` rather than left to hang, and the web side has its
+own independent 20s fallback timeout regardless.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

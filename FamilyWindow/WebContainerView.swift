@@ -24,6 +24,8 @@ struct WebContainerView: UIViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "fwDiagnostics")
         configuration.userContentController.addUserScript(WebDiagnostics.forwardingScript)
         configuration.userContentController.addUserScript(WebDiagnostics.renderDetectionScript)
+        configuration.userContentController.add(context.coordinator, name: "fwNative")
+        configuration.userContentController.addUserScript(NativePasskeyBridge.bridgeScript)
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -133,10 +135,102 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            WebDiagnostics.handle(message: message)
-            if let body = message.body as? [String: Any], body["kind"] as? String == "app-rendered" {
-                markRendered()
+            switch message.name {
+            case "fwDiagnostics":
+                WebDiagnostics.handle(message: message)
+                if let body = message.body as? [String: Any], body["kind"] as? String == "app-rendered" {
+                    markRendered()
+                }
+            case "fwNative":
+                handleNativeMessage(message)
+            default:
+                break
             }
+        }
+
+        // MARK: - Native passkey sign-in (brief: "do the passkey sign-in NATIVELY in the
+        // container app" — WKWebView's own navigator.credentials.get() needs a user gesture and
+        // shows the generic chooser; this runs the real ceremony with ASAuthorizationController
+        // instead, via NativePasskeyAuth.swift).
+
+        private var passkeyTask: Task<Void, Never>?
+
+        private func handleNativeMessage(_ message: WKScriptMessage) {
+            guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+            // Never run two ceremonies at once — ASAuthorizationController's delegate is
+            // one-shot per controller, and a second concurrent attempt would just conflict.
+            // Also the "never loop" guard: a flood of signedOut messages collapses to the one
+            // already in flight, not a new attempt each time.
+            guard passkeyTask == nil else {
+                WebDiagnostics.log.error("ignoring \(type, privacy: .public) — a passkey ceremony is already in flight")
+                return
+            }
+            let auto = (body["auto"] as? Bool) ?? false
+            switch type {
+            case "signedOut" where auto:
+                passkeyTask = Task { [weak self] in
+                    await self?.runNativePasskey(auto: true)
+                    self?.passkeyTask = nil
+                }
+            case "requestPasskeySignIn":
+                passkeyTask = Task { [weak self] in
+                    await self?.runNativePasskey(auto: false)
+                    self?.passkeyTask = nil
+                }
+            default:
+                break
+            }
+        }
+
+        private func runNativePasskey(auto: Bool) async {
+            guard let window = webView?.window else {
+                WebDiagnostics.log.error("no window to anchor the passkey ceremony to")
+                if !auto { await reportNativeResult(ok: false, reason: "no window") }
+                return
+            }
+            let credentialIdHint = KeychainStore.loadRememberedPasskeyCredentialId()
+            let auth = NativePasskeyAuth()
+            let outcome = await auth.run(auto: auto, credentialIdHint: credentialIdHint, anchorWindow: window)
+            switch outcome {
+            case .signedIn(let cookieHeader):
+                await applySessionCookie(cookieHeader)
+            case .notAttempted(let reason), .failed(let reason):
+                // On cancel or failure: tell the page, so it shows the normal sign-in form —
+                // brief's own wording, same handling for both outcomes from the page's point of
+                // view (only the os_log detail differs, already logged inside NativePasskeyAuth).
+                await reportNativeResult(ok: false, reason: reason)
+            }
+        }
+
+        /// Brief: "Take the Set-Cookie session cookie... and put it into the WKWebView's
+        /// websiteDataStore.httpCookieStore, then reload the web view. The user lands signed
+        /// in." Setting it into this same shared cookie store is also what makes
+        /// `cookiesDidChange` fire below, same as an ordinary form sign-in — SignInBridge mints
+        /// the upload token exactly the same way either way, with no extra code needed here.
+        private func applySessionCookie(_ cookieHeader: String) async {
+            guard let webView,
+                  let url = webView.url ?? URL(string: AppConfig.baseURL.absoluteString),
+                  let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": cookieHeader], for: url).first
+            else {
+                WebDiagnostics.log.error("couldn't parse/apply the native session cookie")
+                return
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
+                    continuation.resume()
+                }
+            }
+            webView.reload()
+        }
+
+        private func reportNativeResult(ok: Bool, reason: String?) async {
+            var payload: [String: Any] = ["ok": ok]
+            if let reason { payload["reason"] = reason }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8)
+            else { return }
+            let js = "window.FamilyWindowNativeResult && window.FamilyWindowNativeResult(\(json));"
+            _ = try? await webView?.evaluateJavaScript(js)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

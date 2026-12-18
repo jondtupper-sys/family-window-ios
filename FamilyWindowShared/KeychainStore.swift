@@ -11,6 +11,13 @@ import Security
 enum KeychainStore {
     private static let service = "uk.co.tuppernet.familywindow.apptoken"
     private static let account = "shareExtensionUploadToken"
+    /// Native passkey sign-in's own remembered credential id (NativePasskeyAuth.swift) — separate
+    /// item, separate account, same service+access-group. Not the web app's own remembered-
+    /// passkey flag (that lives in the WKWebView's localStorage, a different storage domain
+    /// entirely); this is purely so a second native auto-sign-in attempt can narrow the
+    /// platform's chooser straight to the one credential that worked last time, same
+    /// optimisation `attemptDirectAutoFaceId` already does server-side for the web flow.
+    private static let passkeyCredentialIdAccount = "nativePasskeyCredentialId"
 
     /// `nil` in the iOS Simulator before Xcode 15 ignored access groups without
     /// an App Group entitlement attached to the running target; real device and
@@ -22,7 +29,7 @@ enum KeychainStore {
         return prefix + AppConfig.keychainAccessGroupSuffix
     }
 
-    private static func baseQuery() -> [String: Any] {
+    private static func baseQuery(account: String) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -42,7 +49,7 @@ enum KeychainStore {
 
     static func save(_ token: DeviceToken) {
         guard let data = try? JSONEncoder().encode(token) else { return }
-        var query = baseQuery()
+        var query = baseQuery(account: account)
         SecItemDelete(query as CFDictionary)
         query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
@@ -50,7 +57,7 @@ enum KeychainStore {
     }
 
     static func load() -> DeviceToken? {
-        var query = baseQuery()
+        var query = baseQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -61,6 +68,26 @@ enum KeychainStore {
     }
 
     static func clear() {
-        SecItemDelete(baseQuery() as CFDictionary)
+        SecItemDelete(baseQuery(account: account) as CFDictionary)
+    }
+
+    static func saveRememberedPasskeyCredentialId(_ credentialId: String) {
+        guard let data = credentialId.data(using: .utf8) else { return }
+        var query = baseQuery(account: passkeyCredentialIdAccount)
+        SecItemDelete(query as CFDictionary)
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    static func loadRememberedPasskeyCredentialId() -> String? {
+        var query = baseQuery(account: passkeyCredentialIdAccount)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
