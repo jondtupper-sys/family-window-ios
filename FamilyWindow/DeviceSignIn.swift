@@ -26,6 +26,7 @@ final class DeviceSignIn {
 
     private static let log = Logger(subsystem: "uk.co.tuppernet.familywindow", category: "device-signin")
     static let faceIDReason = "Sign in to Family Window"
+    static let enrolReason = "Turn on Face ID to sign in to Family Window next time"
 
     enum Outcome {
         case signedIn(cookieHeader: String)
@@ -38,6 +39,10 @@ final class DeviceSignIn {
         case cancelled(detail: String)
         /// A network/server problem; the key is kept for next time.
         case failed(detail: String)
+        /// Face ID is switched off for this app (-6): the key is kept and FaceIDOffNotice is up.
+        /// Deliberately NOT a fall-back to the passkey sheet — that silent swap is what hid the
+        /// problem on Jon's phone.
+        case faceIDDisabled
     }
 
     /// The stored key's id (never the secret), or nil. Loaded off the main thread by `prepare`.
@@ -50,6 +55,10 @@ final class DeviceSignIn {
     private var orphanedKeyId: String?
     private var gate = AutoSignInGate()
     private var mintTracker = DeviceKeyMintTracker()
+    private var enrolPrompt = FaceIDEnrolPrompt()
+    /// The context that passed the "turn on Face ID" ask for a session, kept so a retry after a
+    /// network failure mints without asking again (at most one ask per sign-in).
+    private var approvedEnrol: (sessionValue: String, context: LAContext)?
 
     /// Called once from FamilyWindowApp.init. Keychain work happens off the main thread — nothing
     /// Keychain-shaped may delay the first frame of a first launch.
@@ -145,9 +154,12 @@ final class DeviceSignIn {
         // its own sign-in page (passkey or password + code), not the device passcode.
         context.localizedFallbackTitle = ""
 
+        // Only "this phone genuinely can't do Face ID" stops here (FaceIDPrecheck); -6 and the rest
+        // go on to evaluatePolicy, whose own answer is the one that counts.
         var canError: NSError?
-        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError) {
-            let code = canError?.code ?? LAError.Code.biometryNotAvailable.rawValue
+        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError),
+           FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: canError?.code) {
+            let code = canError?.code ?? 0
             LaunchPhaseLog.mark("faceid-fail", "unavailable LAError=\(code)")
             return handle(decision: DeviceSignInFaceIDDecision.forLAErrorCode(code), laCode: code)
         }
@@ -205,6 +217,9 @@ final class DeviceSignIn {
         case .fallbackDeleteKey:
             deleteLocalKey(reason: "biometry-unavailable LAError=\(laCode)")
             return .fallbackToPasskey
+        case .disabledShowNotice:
+            FaceIDOffNotice.shared.show(context: "sign-in LAError=\(laCode)")
+            return .faceIDDisabled
         }
     }
 
@@ -244,12 +259,7 @@ final class DeviceSignIn {
     // MARK: - Minting (brief: "after any successful sign-in inside the native app ... with no key stored yet")
 
     private func mint(sessionCookieHeader: String, sessionValue: String) async {
-        // A key Face ID can't open would only ever be an orphan on the server.
-        var canError: NSError?
-        guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError) else {
-            LaunchPhaseLog.mark("key-mint-skipped", "biometry unavailable LAError=\(canError?.code ?? 0)")
-            return
-        }
+        guard let enrolContext = await approveFaceIDForMint(sessionValue: sessionValue) else { return }
         do {
             let csrfToken = try await Self.fetchCsrfToken(cookieHeader: sessionCookieHeader)
             var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me/device-signin-keys"))
@@ -271,13 +281,14 @@ final class DeviceSignIn {
             let minted = try JSONDecoder().decode(Minted.self, from: data)
 
             let stored = DeviceSigninKeyStore.StoredKey(keyId: minted.id, key: minted.key)
-            let saveStatus = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored) }.value
+            let saveStatus = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored, context: enrolContext) }.value
             guard saveStatus == errSecSuccess else {
                 LaunchPhaseLog.mark("key-store-failed", "status=\(saveStatus)")
                 await Self.revokeOnServer(keyId: minted.id, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
                 return
             }
             keyId = minted.id
+            approvedEnrol = nil
             LaunchPhaseLog.mark("key-minted")
             if let orphan = orphanedKeyId {
                 orphanedKeyId = nil
@@ -286,6 +297,47 @@ final class DeviceSignIn {
         } catch {
             LaunchPhaseLog.mark("key-mint-failed", "\(error)")
             mintTracker.allowRetry(sessionValue: sessionValue)
+        }
+    }
+
+    /// Right after a sign-in with no key stored: ask once, with iOS's own one-time "Allow Face ID?"
+    /// prompt the first time, then Face ID itself. Returns the passed context, or nil to not mint.
+    /// Real-device bug this replaces (build 57e550a): minting was gated on canEvaluatePolicy, which
+    /// answered -6 before the app had ever evaluated anything, so iOS never asked and no key was
+    /// ever stored. A key is only minted once Face ID has actually passed — a key Face ID can't
+    /// open would only ever be an orphan on the server.
+    private func approveFaceIDForMint(sessionValue: String) async -> LAContext? {
+        if let approved = approvedEnrol, approved.sessionValue == sessionValue { return approved.context }
+        let context = LAContext()
+        context.localizedReason = Self.enrolReason
+        context.localizedFallbackTitle = ""
+        var canError: NSError?
+        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError),
+           FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: canError?.code) {
+            LaunchPhaseLog.mark("key-mint-skipped", "no Face ID on this phone LAError=\(canError?.code ?? 0)")
+            return nil
+        }
+        guard enrolPrompt.mayAsk else {
+            LaunchPhaseLog.mark("key-mint-skipped", "declined earlier this launch")
+            return nil
+        }
+        LaunchPhaseLog.mark("faceid-permission-prompt", canError.map { "canEvaluate LAError=\($0.code)" } ?? "canEvaluate ok")
+        var code: Int?
+        do {
+            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: Self.enrolReason)
+        } catch {
+            code = (error as NSError).code
+        }
+        LaunchPhaseLog.mark("faceid-permission-result", code.map { "LAError=\($0)" } ?? "ok")
+        switch enrolPrompt.record(laErrorCode: code) {
+        case .mint:
+            approvedEnrol = (sessionValue, context)
+            return context
+        case .declined:
+            return nil
+        case .declinedShowNotice:
+            FaceIDOffNotice.shared.show(context: "after sign-in LAError=\(code ?? 0)")
+            return nil
         }
     }
 

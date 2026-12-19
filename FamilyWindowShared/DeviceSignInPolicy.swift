@@ -20,11 +20,17 @@ enum DeviceSignInFaceIDDecision: Equatable {
     /// Face ID can't run right now (locked out after too many tries, or an odd transient state) but
     /// the key is still good for later: fall back to the passkey attempt, which can use the passcode.
     case fallbackKeepKey
-    /// Face ID is gone from this phone (turned off, no faces enrolled, no passcode): a
-    /// `.biometryCurrentSet` item can never be read again. Delete it and fall back to the passkey.
+    /// Face ID is gone from this phone (no faces enrolled, no passcode): a `.biometryCurrentSet`
+    /// item can never be read again. Delete it and fall back to the passkey.
     case fallbackDeleteKey
+    /// -6 biometryNotAvailable: on a phone that HAS Face ID this means Face ID is switched off for
+    /// this app (Settings › Apps › Family Window › Face ID), or iOS hasn't asked yet. Keep the key
+    /// (it works again the moment the switch is on) and show the "Face ID is turned off" notice —
+    /// never a silent fall-back to the passkey sheet (real-device bug, 2026-12-19: -6 was treated as
+    /// "Face ID gone", so every sign-in quietly skipped Face ID).
+    case disabledShowNotice
 
-    /// `code` is the LAError code from evaluatePolicy/canEvaluatePolicy, or nil on success.
+    /// `code` is the LAError code from evaluatePolicy, or nil on success.
     static func forLAErrorCode(_ code: Int?) -> DeviceSignInFaceIDDecision {
         guard let code else { return .proceed }
         switch LAError.Code(rawValue: code) {
@@ -32,11 +38,57 @@ enum DeviceSignInFaceIDDecision: Equatable {
             return .cancelled
         case .authenticationFailed:
             return .failedKeepKey
-        case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet:
+        case .biometryNotAvailable:
+            return .disabledShowNotice
+        case .biometryNotEnrolled, .passcodeNotSet:
             return .fallbackDeleteKey
         default: // .biometryLockout, .notInteractive, .invalidContext, anything newer
             return .fallbackKeepKey
         }
+    }
+}
+
+/// Whether a code from `canEvaluatePolicy` is a reason not to even try. Real-device bug (build
+/// 57e550a, 2026-12-19): minting was gated on canEvaluatePolicy, which returned -6 on Jon's phone
+/// before the app had ever evaluated a policy — so iOS's one-time "Allow Face ID?" prompt was
+/// never reached, Family Window never appeared under Face ID & Passcode › Other Apps, and no key
+/// was ever stored. Only "this phone genuinely can't do Face ID" skips; -6 and everything else go
+/// on to `evaluatePolicy`, which is what makes iOS ask (and tells us for certain if it's denied).
+enum FaceIDPrecheck {
+    static func definitelyUnavailable(canEvaluateCode code: Int?) -> Bool {
+        guard let code else { return false }
+        switch LAError.Code(rawValue: code) {
+        case .biometryNotEnrolled, .passcodeNotSet:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// The "Turn on Face ID to sign in to Family Window next time" ask that comes right after a sign-in
+/// with no key stored: at most once per sign-in (DeviceKeyMintTracker already sees each new session
+/// once), and after a "no" (cancel, mismatch, denied) never again for the rest of this launch — the
+/// next launch's sign-in asks again.
+struct FaceIDEnrolPrompt {
+    private(set) var declinedThisLaunch = false
+
+    var mayAsk: Bool { !declinedThisLaunch }
+
+    enum Result: Equatable {
+        /// Face ID passed — mint and store the key.
+        case mint
+        /// Don't mint; quietly. Asked again on a later launch's sign-in.
+        case declined
+        /// Face ID is off for this app: don't mint, and show the notice with the Settings button.
+        case declinedShowNotice
+    }
+
+    /// `code` is the LAError code from that evaluatePolicy, or nil on success.
+    mutating func record(laErrorCode code: Int?) -> Result {
+        guard let code else { return .mint }
+        declinedThisLaunch = true
+        return LAError.Code(rawValue: code) == .biometryNotAvailable ? .declinedShowNotice : .declined
     }
 }
 

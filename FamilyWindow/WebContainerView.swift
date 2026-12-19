@@ -531,6 +531,9 @@ struct WebContainerView: UIViewRepresentable {
                 await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: detail)
             case .failed(let detail):
                 await reportNativeResult(ok: false, auto: true, code: "failed", reason: detail)
+            case .faceIDDisabled:
+                // The native "Face ID is turned off" banner is up; the page just shows its form.
+                await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: "faceid disabled for app")
             }
         }
 
@@ -552,6 +555,9 @@ struct WebContainerView: UIViewRepresentable {
                 await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: detail)
             case .failed(let detail):
                 await reportNativeResult(ok: false, auto: false, code: "failed", reason: detail)
+            case .faceIDDisabled:
+                // The native banner explains it (with the Settings button); no second message from the page.
+                await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: "faceid disabled for app")
             }
         }
 

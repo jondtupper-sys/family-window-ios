@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     @StateObject private var signInBridge = SignInBridge()
+    @ObservedObject private var faceIDOffNotice = FaceIDOffNotice.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var hasFailed = false
@@ -67,6 +68,14 @@ struct RootView: View {
             if hasFailed {
                 LoadErrorView(onRetry: retry)
                     .onLongPressGesture(minimumDuration: 1.5) { showDebugSheet = true }
+            }
+
+            // "Face ID is turned off for Family Window" (FaceIDOffNotice.swift) — over the page,
+            // under the splash; never a silent fall-back to the passkey sheet.
+            if faceIDOffNotice.isVisible {
+                FaceIDOffBanner(notice: faceIDOffNotice)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .transition(reduceMotion ? .identity : .move(edge: .top).combined(with: .opacity))
             }
 
             if showSplash {

@@ -963,6 +963,17 @@ session. Server side, migration and threat model: `../family-window` (`routes/de
   automatic attempt straight after the sign-out; the next cold launch or foreground goes straight
   to Face ID. Face ID is turned off for a phone by removing it in Profile → Security (from this
   phone, the local copy is deleted at once; elsewhere, at the next `device_key_invalid`).
+- **Asking for Face ID after sign-in** (real-device fix, 2026-12-19): build 57e550a gated minting
+  on `canEvaluatePolicy`, which answered -6 on Jon's phone before the app had ever evaluated a
+  policy, so iOS never showed "Allow Face ID?" and no key was ever stored. Now only -7 (no faces)
+  and -5 (no passcode) skip (`FaceIDPrecheck`); otherwise the app calls `evaluatePolicy` once
+  ("Turn on Face ID to sign in to Family Window next time"), which shows iOS's one-time prompt and
+  then Face ID, and mints only after that passes. A "no" isn't asked again this launch
+  (`FaceIDEnrolPrompt`); the next launch's sign-in asks again.
+- **Face ID switched off for the app** (-6 from `evaluatePolicy`, at the ask or at sign-in): never
+  a silent passkey fall-back. A native banner (`FaceIDOffNotice.swift`) says "Face ID is turned off
+  for Family Window. Turn it on in Settings › Apps › Family Window › Face ID." with an Open Settings
+  button. The key is kept.
 - **"Sign in with Face ID" button**: with a key, Face ID only; the passkey sheet only when there's
   no key, it's invalid, or Face ID changed/locked out. A cancel shows no error.
 - **Reinstall**: on `firstLaunchAfterInstall` a leftover key is deleted, and revoked on the server
@@ -972,6 +983,7 @@ session. Server side, migration and threat model: `../family-window` (`routes/de
   - `device-signin-ok`/`-failed`, `key-minted`, `key-mint-refused`/`-failed`/`-skipped`,
     `key-store-failed`, `key-deleted reason=…`;
   - `signed-out-by-user`, `signed-out-detected`, `auto-signin-skipped`, `auto-signin-foreground`.
+  - `faceid-permission-prompt`, `faceid-permission-result ok|LAError=N`, `faceid-denied-notice-shown`.
 - **Tests**: `DeviceSignInPolicyTests` (FamilyWindowShareTests) cover the Face ID outcome mapping,
   `device_key_invalid` detection, the gate (including the sign-out bug), and when to mint. The
   real Face ID prompt and the biometry-gated Keychain read can't run headlessly.

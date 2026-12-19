@@ -59,7 +59,9 @@ enum DeviceSigninKeyStore {
     /// Replaces any existing item. Returns the OSStatus (errSecSuccess on success) — fails, for
     /// instance, with no passcode set, which is why the caller checks Face ID is usable first and
     /// revokes the just-minted server key if this fails anyway.
-    static func save(_ stored: StoredKey) -> OSStatus {
+    /// `context`: the LAContext that just passed Face ID for the "turn on Face ID" ask
+    /// (DeviceSignIn.mint), so storing never needs a second prompt.
+    static func save(_ stored: StoredKey, context: LAContext? = nil) -> OSStatus {
         guard let data = try? JSONEncoder().encode(stored) else { return errSecParam }
         var error: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
@@ -72,6 +74,7 @@ enum DeviceSigninKeyStore {
         query[kSecValueData as String] = data
         query[kSecAttrAccessControl as String] = access
         query[kSecAttrGeneric as String] = Data(stored.keyId.utf8)
+        if let context { query[kSecUseAuthenticationContext as String] = context }
         return SecItemAdd(query as CFDictionary, nil)
     }
 

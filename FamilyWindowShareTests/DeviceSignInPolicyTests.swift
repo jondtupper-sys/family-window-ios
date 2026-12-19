@@ -28,9 +28,47 @@ final class DeviceSignInPolicyTests: XCTestCase {
     }
 
     func testFaceIDGoneDeletesTheKeyAndFallsBack() {
-        for code in [LAError.Code.biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet] {
+        for code in [LAError.Code.biometryNotEnrolled, .passcodeNotSet] {
             XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(code.rawValue), .fallbackDeleteKey, "\(code)")
         }
+    }
+
+    /// Real-device bug (2026-12-19): -6 is "Face ID switched off for this app" on a Face ID phone —
+    /// keep the key and say so, never a silent passkey fall-back.
+    func testBiometryNotAvailableKeepsTheKeyAndShowsTheNotice() {
+        XCTAssertEqual(DeviceSignInFaceIDDecision.forLAErrorCode(LAError.Code.biometryNotAvailable.rawValue), .disabledShowNotice)
+    }
+
+    // MARK: - Asking for Face ID after a sign-in (the mint gate)
+
+    /// Build 57e550a skipped minting on canEvaluatePolicy's -6, so iOS never asked at all.
+    func testPrecheckOnlySkipsWhenThePhoneGenuinelyCannotDoFaceID() {
+        XCTAssertFalse(FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: nil))
+        XCTAssertFalse(FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: LAError.Code.biometryNotAvailable.rawValue))
+        XCTAssertFalse(FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: LAError.Code.biometryLockout.rawValue))
+        XCTAssertTrue(FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: LAError.Code.biometryNotEnrolled.rawValue))
+        XCTAssertTrue(FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: LAError.Code.passcodeNotSet.rawValue))
+    }
+
+    func testEnrolPromptSuccessMints() {
+        var prompt = FaceIDEnrolPrompt()
+        XCTAssertTrue(prompt.mayAsk)
+        XCTAssertEqual(prompt.record(laErrorCode: nil), .mint)
+        XCTAssertTrue(prompt.mayAsk)
+    }
+
+    func testEnrolPromptCancelIsNotAskedAgainThisLaunch() {
+        var prompt = FaceIDEnrolPrompt()
+        XCTAssertEqual(prompt.record(laErrorCode: LAError.Code.userCancel.rawValue), .declined)
+        XCTAssertFalse(prompt.mayAsk)
+        // A fresh launch starts with a fresh prompt.
+        XCTAssertTrue(FaceIDEnrolPrompt().mayAsk)
+    }
+
+    func testEnrolPromptDeniedShowsTheNotice() {
+        var prompt = FaceIDEnrolPrompt()
+        XCTAssertEqual(prompt.record(laErrorCode: LAError.Code.biometryNotAvailable.rawValue), .declinedShowNotice)
+        XCTAssertFalse(prompt.mayAsk)
     }
 
     // MARK: - Server response
