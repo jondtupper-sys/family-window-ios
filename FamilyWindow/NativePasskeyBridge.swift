@@ -38,11 +38,12 @@ import WebKit
 ///     `deviceSignInKeyId: '<id>' | null` — the id (never the secret) of the device sign-in key this
 ///     phone holds, kept current live by WebContainerView.Coordinator.refreshDeviceSignInBridge.
 ///     The page posts `{type:'signedOutByUser'}` on an explicit Sign out, BEFORE calling
-///     /auth/logout (with `{keyId}` in the body so the server revokes it): native deletes its local
-///     key and skips the automatic attempt on the sign-in page that follows. Profile -> Security
-///     posts `{type:'deviceSignInKeyRemoved', keyId}` after removing this phone's key. The
-///     existing `{type:'signedOut', auto:true}` now tries the device key first (Face ID only), then
-///     the passkey; results come back on the same `FamilyWindowNativeResult` callback.
+///     /auth/logout: native skips the automatic attempt on the sign-in page that follows, and KEEPS
+///     the key (Jon, 2026-12-19, "like banking apps") so the next open goes straight to Face ID.
+///     Profile -> Security posts `{type:'deviceSignInKeyRemoved', keyId}` after removing this phone's
+///     key, which does delete it. `{type:'signedOut', auto:true}` and `{type:'requestPasskeySignIn'}`
+///     (the Face ID button) both try the device key first (Face ID only), then the passkey; results
+///     come back on the same `FamilyWindowNativeResult` callback.
 ///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
 ///     permission prompt native already shows automatically right after a successful sign-in
 ///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.

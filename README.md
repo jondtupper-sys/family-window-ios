@@ -959,8 +959,12 @@ session. Server side, migration and threat model: `../family-window` (`routes/de
   launch / foreground. A sign-out is recognised two ways:
   - the page's new `{type:'signedOutByUser'}`, posted before `/auth/logout`;
   - the session cookie disappearing, which also covers older web builds.
-- **Sign-out** deletes the local key; the web sends its id with `/auth/logout` so the server
-  revokes it (`window.FamilyWindowNative.deviceSignInKeyId`, kept current live).
+- **Sign-out keeps the key** (Jon, 2026-12-19, "like banking apps"; `DeviceKeyEvent`). No
+  automatic attempt straight after the sign-out; the next cold launch or foreground goes straight
+  to Face ID. Face ID is turned off for a phone by removing it in Profile → Security (from this
+  phone, the local copy is deleted at once; elsewhere, at the next `device_key_invalid`).
+- **"Sign in with Face ID" button**: with a key, Face ID only; the passkey sheet only when there's
+  no key, it's invalid, or Face ID changed/locked out. A cancel shows no error.
 - **Reinstall**: on `firstLaunchAfterInstall` a leftover key is deleted, and revoked on the server
   after the next sign-in.
 - **Diagnostics** (LaunchPhaseLog → server), never the secret:

@@ -368,8 +368,8 @@ struct WebContainerView: UIViewRepresentable {
                     self?.passkeyTask = nil
                 }
             case "requestPasskeySignIn":
-                passkeyTask = Task { [weak self] in
-                    await self?.runNativePasskey(auto: false)
+                passkeyTask = Task { @MainActor [weak self] in
+                    await self?.runManualSignIn()
                     self?.passkeyTask = nil
                 }
             case "registerPasskey":
@@ -531,6 +531,27 @@ struct WebContainerView: UIViewRepresentable {
                 await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: detail)
             case .failed(let detail):
                 await reportNativeResult(ok: false, auto: true, code: "failed", reason: detail)
+            }
+        }
+
+        /// The sign-in page's "Sign in with Face ID" button (Jon, 2026-12-19): with a device key on
+        /// this phone, Face ID only — no passkey sheet. The passkey (shown in full, as an explicit
+        /// tap) only when there's no key, the key is no longer valid, or Face ID changed/locked out.
+        /// Never gated by AutoSignInGate: the person asked for it.
+        @MainActor
+        private func runManualSignIn() async {
+            switch await DeviceSignIn.shared.signIn() {
+            case .signedIn(let cookieHeader):
+                await applySessionCookie(cookieHeader)
+            case .noKey, .fallbackToPasskey:
+                await runNativePasskey(auto: false)
+            case .cancelled(let detail):
+                // They tapped, then said no (or the face didn't match): no error text, the form and
+                // the button are simply back. Reported as auto so the page — including the web build
+                // already deployed — shows nothing (nativeSignInErrorMessage stays silent for auto).
+                await reportNativeResult(ok: false, auto: true, code: "no_credential", reason: detail)
+            case .failed(let detail):
+                await reportNativeResult(ok: false, auto: false, code: "failed", reason: detail)
             }
         }
 

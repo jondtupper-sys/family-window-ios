@@ -97,18 +97,18 @@ final class DeviceSignIn {
         gate.takeForegroundAttempt()
     }
 
-    /// The page's `{type:'signedOutByUser'}` — an explicit Sign out. The page has already read the
-    /// key id to send with /auth/logout (so the server revokes it); this removes the local copy and
-    /// makes sure no automatic attempt pops up on the sign-in page that follows.
+    /// The page's `{type:'signedOutByUser'}` — an explicit Sign out. Makes sure no automatic
+    /// attempt pops up on the sign-in page that follows. The key is KEPT (DeviceKeyEvent: Jon,
+    /// 2026-12-19, "like banking apps"), so the next cold launch / foreground goes straight to Face ID.
     func userSignedOut() {
         gate.userSignedOut()
-        LaunchPhaseLog.mark("signed-out-by-user")
-        deleteLocalKey(reason: "signed-out")
+        LaunchPhaseLog.mark("signed-out-by-user", keyId == nil ? "no key" : "key kept")
     }
 
-    /// Profile -> Security removed a key; if it's this phone's, drop the local copy now.
+    /// Profile -> Security removed a key; if it's this phone's, drop the local copy now rather
+    /// than finding out from `device_key_invalid` at the next Face ID.
     func keyRemovedInProfile(keyId removed: String) {
-        guard removed == keyId else { return }
+        guard DeviceKeyEvent.removedInProfile(thisPhone: removed == keyId).deletesLocalKey else { return }
         deleteLocalKey(reason: "removed-in-profile")
     }
 
@@ -117,8 +117,8 @@ final class DeviceSignIn {
     /// mints a key for a brand-new session if this phone has none.
     func cookieJarChanged(sessionValue: String?) {
         if gate.observeSessionCookie(present: sessionValue != nil) {
+            // A sign-out: the gate is now disarmed; the key stays (DeviceKeyEvent.sessionCookieRemoved).
             LaunchPhaseLog.mark("signed-out-detected", "session cookie removed")
-            deleteLocalKey(reason: "session-cookie-removed")
             return
         }
         guard let sessionValue else { return }

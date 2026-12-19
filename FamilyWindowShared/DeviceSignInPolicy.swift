@@ -40,6 +40,39 @@ enum DeviceSignInFaceIDDecision: Equatable {
     }
 }
 
+/// What removes the phone's own copy of the device sign-in key. Jon, 2026-12-19: signing out must
+/// KEEP Face ID on this phone, like banking apps — the first build deleted the key on sign-out (and
+/// the web revoked it with /auth/logout), so the next open fell back to the passkey sheet. Now only
+/// things that mean "this key can never work again" or "the owner turned it off" remove it.
+enum DeviceKeyEvent: Equatable {
+    /// The page's `{type:'signedOutByUser'}` — an ordinary Sign out.
+    case signedOutByUser
+    /// The session cookie disappeared (a sign-out, seen from the cookie jar).
+    case sessionCookieRemoved
+    /// Profile -> Security removed a phone; `thisPhone` when it was this phone's own key.
+    case removedInProfile(thisPhone: Bool)
+    /// `POST /auth/device-signin` answered `device_key_invalid` (revoked by password change/reset,
+    /// TOTP re-enrol, admin "revoke devices", user disabled, or removed in Profile elsewhere).
+    case serverSaysInvalid
+    /// Face ID turned off / no faces / no passcode: a `.biometryCurrentSet` item can't be read again.
+    case biometryGone
+    /// Face matched but the item couldn't be read — what a changed Face ID enrolment looks like.
+    case itemUnreadable
+    /// First launch after a reinstall found a key the previous install left behind.
+    case reinstall
+
+    var deletesLocalKey: Bool {
+        switch self {
+        case .signedOutByUser, .sessionCookieRemoved:
+            return false
+        case .removedInProfile(let thisPhone):
+            return thisPhone
+        case .serverSaysInvalid, .biometryGone, .itemUnreadable, .reinstall:
+            return true
+        }
+    }
+}
+
 /// `POST /api/v1/auth/device-signin` answers a revoked/unknown/wrong key and a disabled user all
 /// with 401 `{error:{code:'device_key_invalid'}}` (apps/api/src/routes/auth.ts) — the one answer
 /// that means "delete your local copy". Anything else (offline, 429, 5xx) keeps the key.

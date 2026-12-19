@@ -105,6 +105,37 @@ final class DeviceSignInPolicyTests: XCTestCase {
         XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
     }
 
+    // MARK: - What removes the local key (Jon, 2026-12-19: sign-out keeps Face ID)
+
+    func testSigningOutKeepsTheKey() {
+        XCTAssertFalse(DeviceKeyEvent.signedOutByUser.deletesLocalKey)
+        XCTAssertFalse(DeviceKeyEvent.sessionCookieRemoved.deletesLocalKey)
+    }
+
+    func testRemovingThisPhoneInProfileDeletesItButAnotherPhoneDoesNot() {
+        XCTAssertTrue(DeviceKeyEvent.removedInProfile(thisPhone: true).deletesLocalKey)
+        XCTAssertFalse(DeviceKeyEvent.removedInProfile(thisPhone: false).deletesLocalKey)
+    }
+
+    func testKeysThatCanNeverWorkAgainAreDeleted() {
+        for event in [DeviceKeyEvent.serverSaysInvalid, .biometryGone, .itemUnreadable, .reinstall] {
+            XCTAssertTrue(event.deletesLocalKey, "\(event)")
+        }
+    }
+
+    /// Sign out (key kept), stay on the sign-in page with nothing popping up, then the next return
+    /// to the app gets its one automatic attempt — which, with the key kept, is Face ID.
+    func testAfterSignOutNoAttemptUntilTheNextForeground() {
+        var gate = AutoSignInGate()
+        gate.observeSessionCookie(present: true)
+        gate.userSignedOut()
+        XCTAssertFalse(DeviceKeyEvent.signedOutByUser.deletesLocalKey)
+        XCTAssertTrue(gate.observeSessionCookie(present: false))
+        XCTAssertFalse(gate.takePageRequestedAttempt(sessionCookiePresent: false))
+        gate.enteredForeground()
+        XCTAssertTrue(gate.takeForegroundAttempt())
+    }
+
     // MARK: - When to mint
 
     func testMintsOnceForANewSessionButNeverForTheLaunchSession() {
