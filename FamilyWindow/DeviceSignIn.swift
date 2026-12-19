@@ -65,24 +65,38 @@ final class DeviceSignIn {
     func prepare(firstLaunchAfterInstall: Bool) {
         guard prepared == nil else { return }
         prepared = Task { [weak self] in
-            let (leftover, current) = await Task.detached(priority: .utility) { () -> (String?, String?) in
+            let (leftover, reinstallLookup, lookup) = await Task.detached(priority: .utility) {
+                () -> (String?, DeviceSigninKeyStore.Lookup?, DeviceSigninKeyStore.Lookup) in
                 var leftover: String?
-                if firstLaunchAfterInstall, let id = DeviceSigninKeyStore.storedKeyId() {
+                var reinstallLookup: DeviceSigninKeyStore.Lookup?
+                if firstLaunchAfterInstall {
                     // Brief: "Keychain items survive app deletion (precedent: the stale
                     // credential-hint bug fixed in 6abc53d). On firstLaunchAfterInstall, delete
-                    // any leftover device key."
+                    // any leftover device key." Both items, whatever lookup() found.
+                    let found = DeviceSigninKeyStore.lookup()
+                    if case .present(let id) = found.presence { leftover = id }
                     DeviceSigninKeyStore.delete()
-                    leftover = id
+                    reinstallLookup = found
                 }
-                return (leftover, DeviceSigninKeyStore.storedKeyId())
+                return (leftover, reinstallLookup, DeviceSigninKeyStore.lookup())
             }.value
             guard let self else { return }
-            if let leftover {
-                self.orphanedKeyId = leftover
-                LaunchPhaseLog.mark("key-deleted", "reason=reinstall")
+            if let reinstallLookup, reinstallLookup.presence != .none {
+                LaunchPhaseLog.mark("key-deleted", "reason=reinstall id=\(reinstallLookup.idStatus) protected=\(reinstallLookup.protectedStatus)")
             }
-            self.keyId = current
-            LaunchPhaseLog.mark("device-key", current == nil ? "none" : "present")
+            self.orphanedKeyId = leftover
+            switch lookup.presence {
+            case .present(let id):
+                self.keyId = id
+                LaunchPhaseLog.mark("device-key", "present")
+            case .orphanDeleteProtected:
+                self.keyId = nil
+                LaunchPhaseLog.mark("key-deleted", "reason=no-id-item protected=\(lookup.protectedStatus)")
+                LaunchPhaseLog.mark("device-key", "none status=\(lookup.idStatus)")
+            case .none:
+                self.keyId = nil
+                LaunchPhaseLog.mark("device-key", "none status=\(lookup.idStatus) protected=\(lookup.protectedStatus)")
+            }
         }
     }
 
@@ -281,9 +295,10 @@ final class DeviceSignIn {
             let minted = try JSONDecoder().decode(Minted.self, from: data)
 
             let stored = DeviceSigninKeyStore.StoredKey(keyId: minted.id, key: minted.key)
-            let saveStatus = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored, context: enrolContext) }.value
-            guard saveStatus == errSecSuccess else {
-                LaunchPhaseLog.mark("key-store-failed", "status=\(saveStatus)")
+            let saved = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored, context: enrolContext) }.value
+            LaunchPhaseLog.mark("key-store", "save=\(saved.protectedStatus) id=\(saved.idStatus)")
+            guard saved.ok else {
+                LaunchPhaseLog.mark("key-store-failed", "save=\(saved.protectedStatus) id=\(saved.idStatus)")
                 await Self.revokeOnServer(keyId: minted.id, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
                 return
             }

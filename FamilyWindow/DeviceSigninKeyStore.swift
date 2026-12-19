@@ -15,14 +15,18 @@ import Security
 ///     iCloud Keychain, never restored onto another phone, gone if the passcode is removed, and
 ///     unreadable for good if the set of enrolled faces changes (so a face added later can't use
 ///     a key minted before it);
-///   - reading the *secret* needs Face ID; reading the item's *attributes* doesn't. The key id is
-///     kept in `kSecAttrGeneric` so the app can tell the page which key this phone holds (for
-///     sign-out revocation) and know a key exists, without ever prompting.
+///   - the key id (not secret) is ALSO kept in a second, plain item (`idAccount`,
+///     AfterFirstUnlockThisDeviceOnly, no access control) in the same group, so the app can know a
+///     key exists and tell the page its id without prompting. Real-device bug (ab60542): reading
+///     the protected item's attributes with interactionNotAllowed returns
+///     errSecInteractionNotAllowed on a real iPhone (the Simulator allowed it), so every launch
+///     thought there was no key. See DeviceKeyPresence.
 ///
 /// Every call here is synchronous Keychain work — callers keep it off the main thread.
 enum DeviceSigninKeyStore {
     private static let service = "uk.co.tuppernet.familywindow.devicesignin"
     private static let account = "deviceSigninKey"
+    private static let idAccount = "device-signin-key-id"
     private static let accessGroupSuffix = "uk.co.tuppernet.familywindow.devicesignin"
 
     struct StoredKey: Codable {
@@ -45,7 +49,7 @@ enum DeviceSigninKeyStore {
         return prefix + accessGroupSuffix
     }
 
-    private static func baseQuery() -> [String: Any] {
+    private static func baseQuery(account: String = account) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -61,37 +65,79 @@ enum DeviceSigninKeyStore {
     /// revokes the just-minted server key if this fails anyway.
     /// `context`: the LAContext that just passed Face ID for the "turn on Face ID" ask
     /// (DeviceSignIn.mint), so storing never needs a second prompt.
-    static func save(_ stored: StoredKey, context: LAContext? = nil) -> OSStatus {
-        guard let data = try? JSONEncoder().encode(stored) else { return errSecParam }
+    /// Both OSStatus values go to the diagnostics (`key-store save=<> id=<>`). Success means both.
+    struct SaveResult {
+        var protectedStatus: OSStatus
+        var idStatus: OSStatus
+        var ok: Bool { protectedStatus == errSecSuccess && idStatus == errSecSuccess }
+    }
+
+    static func save(_ stored: StoredKey, context: LAContext? = nil) -> SaveResult {
+        guard let data = try? JSONEncoder().encode(stored) else { return SaveResult(protectedStatus: errSecParam, idStatus: errSecParam) }
         var error: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, &error
         ) else {
-            return errSecParam
+            return SaveResult(protectedStatus: errSecParam, idStatus: errSecParam)
         }
-        SecItemDelete(baseQuery() as CFDictionary)
+        delete()
         var query = baseQuery()
         query[kSecValueData as String] = data
         query[kSecAttrAccessControl as String] = access
-        query[kSecAttrGeneric as String] = Data(stored.keyId.utf8)
         if let context { query[kSecUseAuthenticationContext as String] = context }
-        return SecItemAdd(query as CFDictionary, nil)
+        let protectedStatus = SecItemAdd(query as CFDictionary, nil)
+        guard protectedStatus == errSecSuccess else { return SaveResult(protectedStatus: protectedStatus, idStatus: errSecNotAvailable) }
+
+        var idQuery = baseQuery(account: idAccount)
+        idQuery[kSecValueData as String] = Data(stored.keyId.utf8)
+        idQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let idStatus = SecItemAdd(idQuery as CFDictionary, nil)
+        // A protected item nobody can find again is an orphan — remove it if its id didn't stick.
+        if idStatus != errSecSuccess { SecItemDelete(baseQuery() as CFDictionary) }
+        return SaveResult(protectedStatus: protectedStatus, idStatus: idStatus)
     }
 
-    /// The stored key's id, read from its attributes only — never prompts. nil = no key.
-    static func storedKeyId() -> String? {
+    /// What `lookup()` found, with the raw statuses for the diagnostics.
+    struct Lookup {
+        var presence: DeviceKeyPresence
+        var idStatus: OSStatus
+        var protectedStatus: OSStatus
+    }
+
+    /// Never prompts. Reads the plain id item, and checks the protected item exists with a no-UI
+    /// presence query (errSecInteractionNotAllowed there means "exists, needs Face ID"). Cleans up
+    /// a protected item with no id (left by ab60542) or a stray id with no protected item.
+    static func lookup() -> Lookup {
+        var idQuery = baseQuery(account: idAccount)
+        idQuery[kSecReturnData as String] = true
+        idQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        var idResult: AnyObject?
+        let idStatus = SecItemCopyMatching(idQuery as CFDictionary, &idResult)
+        let keyId = (idResult as? Data).flatMap { String(data: $0, encoding: .utf8) }
+
         let context = LAContext()
         context.interactionNotAllowed = true
-        var query = baseQuery()
-        query[kSecReturnAttributes as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecUseAuthenticationContext as String] = context
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let attributes = result as? [String: Any],
-              let generic = attributes[kSecAttrGeneric as String] as? Data
-        else { return nil }
-        return String(data: generic, encoding: .utf8)
+        var presenceQuery = baseQuery()
+        presenceQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        presenceQuery[kSecUseAuthenticationContext as String] = context
+        let protectedStatus = SecItemCopyMatching(presenceQuery as CFDictionary, nil)
+
+        let presence = DeviceKeyPresence.decide(idStatus: idStatus, keyId: keyId, protectedStatus: protectedStatus)
+        switch presence {
+        case .present:
+            break
+        case .orphanDeleteProtected:
+            delete()
+        case .none:
+            if idStatus == errSecSuccess { delete() } // stray id with nothing behind it
+        }
+        return Lookup(presence: presence, idStatus: idStatus, protectedStatus: protectedStatus)
+    }
+
+    /// The stored key's id, or nil — never prompts.
+    static func storedKeyId() -> String? {
+        if case .present(let keyId) = lookup().presence { return keyId }
+        return nil
     }
 
     /// Reads the secret using a context that has ALREADY passed Face ID (DeviceSignIn evaluates it
@@ -112,7 +158,9 @@ enum DeviceSigninKeyStore {
         return .key(stored)
     }
 
+    /// Both items, always together.
     static func delete() {
         SecItemDelete(baseQuery() as CFDictionary)
+        SecItemDelete(baseQuery(account: idAccount) as CFDictionary)
     }
 }

@@ -174,6 +174,26 @@ final class DeviceSignInPolicyTests: XCTestCase {
         XCTAssertTrue(gate.takeForegroundAttempt())
     }
 
+    // MARK: - Is there a key? (real-device bug: the protected item's attributes read -25308)
+
+    func testIdItemPlusProtectedItemIsPresentEvenWhenTheProtectedItemNeedsFaceID() {
+        XCTAssertEqual(DeviceKeyPresence.decide(idStatus: 0, keyId: "k1", protectedStatus: -25308), .present(keyId: "k1"))
+        XCTAssertEqual(DeviceKeyPresence.decide(idStatus: 0, keyId: "k1", protectedStatus: 0), .present(keyId: "k1"))
+    }
+
+    /// Exactly what build ab60542 left on Jon's phone: a protected item, no id item.
+    func testProtectedItemWithoutAnIdIsAnOrphanToDelete() {
+        XCTAssertEqual(DeviceKeyPresence.decide(idStatus: -25300, keyId: nil, protectedStatus: -25308), .orphanDeleteProtected)
+    }
+
+    func testNothingStoredIsNone() {
+        XCTAssertEqual(DeviceKeyPresence.decide(idStatus: -25300, keyId: nil, protectedStatus: -25300), .none)
+    }
+
+    func testStrayIdWithNoProtectedItemIsNone() {
+        XCTAssertEqual(DeviceKeyPresence.decide(idStatus: 0, keyId: "k1", protectedStatus: -25300), .none)
+    }
+
     // MARK: - When to mint
 
     func testMintsOnceForANewSessionButNeverForTheLaunchSession() {

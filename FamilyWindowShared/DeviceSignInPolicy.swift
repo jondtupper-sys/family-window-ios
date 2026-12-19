@@ -92,6 +92,37 @@ struct FaceIDEnrolPrompt {
     }
 }
 
+/// Is there a usable device sign-in key on this phone? Real-device bug (build ab60542, 2026-12-19):
+/// the key id was read from the biometry-protected item's attributes under an LAContext with
+/// interactionNotAllowed — the Simulator allowed that, a real iPhone answers
+/// errSecInteractionNotAllowed (-25308), so every launch logged `device-key none` and a stored key
+/// was never used. The id now lives in its own plain (non-access-controlled) item; this decides
+/// from the two lookups' OSStatus values (raw Int32s, so it stays testable without a Keychain).
+enum DeviceKeyPresence: Equatable {
+    case present(keyId: String)
+    case none
+    /// The protected item exists but its plain id item doesn't (what ab60542 left behind): delete
+    /// the protected item now so the next sign-in re-enrols cleanly — no orphan that can never be
+    /// named, revoked or reported to the page.
+    case orphanDeleteProtected
+
+    static let errSecSuccess: Int32 = 0
+    static let errSecItemNotFound: Int32 = -25300
+    static let errSecInteractionNotAllowed: Int32 = -25308
+
+    /// `idStatus`/`keyId`: the plain id item lookup. `protectedStatus`: a no-prompt presence query
+    /// on the protected item (success or errSecInteractionNotAllowed both mean "it exists").
+    static func decide(idStatus: Int32, keyId: String?, protectedStatus: Int32) -> DeviceKeyPresence {
+        let protectedExists = protectedStatus == errSecSuccess || protectedStatus == errSecInteractionNotAllowed
+        if idStatus == errSecSuccess, let keyId, !keyId.isEmpty {
+            // An id with no protected item behind it is just as unusable — treat as none (the
+            // caller deletes the stray id item).
+            return protectedExists ? .present(keyId: keyId) : .none
+        }
+        return protectedExists ? .orphanDeleteProtected : .none
+    }
+}
+
 /// What removes the phone's own copy of the device sign-in key. Jon, 2026-12-19: signing out must
 /// KEEP Face ID on this phone, like banking apps — the first build deleted the key on sign-out (and
 /// the web revoked it with /auth/logout), so the next open fell back to the passkey sheet. Now only
