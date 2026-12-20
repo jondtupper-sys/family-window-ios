@@ -43,7 +43,11 @@ import WebKit
 ///     Profile -> Security posts `{type:'deviceSignInKeyRemoved', keyId}` after removing this phone's
 ///     key, which does delete it. `{type:'signedOut', auto:true}` and `{type:'requestPasskeySignIn'}`
 ///     (the Face ID button) both try the device key first (Face ID only), then the passkey; results
-///     come back on the same `FamilyWindowNativeResult` callback.
+///     come back on the same `FamilyWindowNativeResult` callback. `faceIdEnrol: true`: Profile ->
+///     Security may post `{type:'enableFaceIDSignIn'}` ("Turn on Face ID for this iPhone"); native
+///     answers `window.FamilyWindowNativeFaceIDResult({ok, code})`, code `cancelled` | `denied` |
+///     `reauth_required` | `unavailable` | `failed`. The app also offers this by itself right
+///     after a sign-in (FaceIDOfferSheet).
 ///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
 ///     permission prompt native already shows automatically right after a successful sign-in
 ///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.
@@ -57,7 +61,7 @@ enum NativePasskeyBridge {
         // cheap, permanent evidence in os_log that the bridge actually loaded, both for this
         // worker's own verification and for anyone debugging a real report later.
         let source = """
-        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true, deviceSignIn: true, deviceSignInKeyId: \(jsLiteral(deviceSignInKeyId)) };
+        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true, deviceSignIn: true, faceIdEnrol: true, deviceSignInKeyId: \(jsLiteral(deviceSignInKeyId)) };
         try { window.webkit.messageHandlers.fwDiagnostics.postMessage({ kind: 'native-bridge-loaded', detail: 'FamilyWindowNative installed' }); } catch (e) {}
         """
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)

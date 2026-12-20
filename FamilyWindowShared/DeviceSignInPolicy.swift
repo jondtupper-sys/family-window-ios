@@ -66,6 +66,46 @@ enum FaceIDPrecheck {
     }
 }
 
+/// When to show the "Sign in with Face ID next time?" offer (FaceIDOfferSheet.swift) — Jon,
+/// 2026-12-20: "When somebody signs in with iPhone, I want it to ask if they want to enable Face ID.
+/// I don't want them to go through the menu and Security. As easy as possible." Only straight after
+/// a real sign-in (password + code, invite, passkey — the caller only asks for a session this
+/// launch hadn't seen), and never on top of anything or more than needed.
+enum FaceIDOfferPolicy {
+    /// "Not now" snoozes the offer on this phone for 30 days; Profile -> Security still works any time.
+    static let snoozeSeconds: TimeInterval = 30 * 24 * 60 * 60
+
+    enum Decision: Equatable {
+        case offer
+        /// The reason goes to the diagnostics as `faceid-offer-suppressed reason=<reason>`.
+        case suppress(reason: String)
+    }
+
+    static func decide(
+        sessionFromFaceID: Bool,
+        keyStored: Bool,
+        canEvaluateCode: Int?,
+        shownThisLaunch: Bool,
+        noticeVisible: Bool,
+        snoozedUntil: Date?,
+        now: Date
+    ) -> Decision {
+        if sessionFromFaceID { return .suppress(reason: "faceid-signin") }
+        if keyStored { return .suppress(reason: "key-present") }
+        if FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: canEvaluateCode) {
+            return .suppress(reason: "no-faceid LAError=\(canEvaluateCode ?? 0)")
+        }
+        if shownThisLaunch { return .suppress(reason: "shown-this-launch") }
+        if noticeVisible { return .suppress(reason: "notice-visible") }
+        if let snoozedUntil, now < snoozedUntil { return .suppress(reason: "snoozed") }
+        return .offer
+    }
+
+    static func snoozeUntil(from now: Date) -> Date {
+        now.addingTimeInterval(snoozeSeconds)
+    }
+}
+
 /// The "Turn on Face ID to sign in to Family Window next time" ask that comes right after a sign-in
 /// with no key stored: at most once per sign-in (DeviceKeyMintTracker already sees each new session
 /// once), and after a "no" (cancel, mismatch, denied) never again for the rest of this launch — the

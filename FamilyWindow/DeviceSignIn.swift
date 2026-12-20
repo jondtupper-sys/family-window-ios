@@ -57,6 +57,10 @@ final class DeviceSignIn {
     private var gate = AutoSignInGate()
     private var mintTracker = DeviceKeyMintTracker()
     private var enrolPrompt = FaceIDEnrolPrompt()
+    /// The session the device key itself just produced — never offered Face ID (it already has it).
+    private var faceIDSessionValue: String?
+    private var offerShownThisLaunch = false
+    private static let offerSnoozeKey = "fw.faceIdOfferSnoozedUntil"
     /// The context that passed the "turn on Face ID" ask for a session, kept so a retry after a
     /// network failure mints without asking again (at most one ask per sign-in).
     private var approvedEnrol: (sessionValue: String, context: LAContext)?
@@ -149,8 +153,10 @@ final class DeviceSignIn {
         Task { [weak self] in
             guard let self else { return }
             await self.prepared?.value
-            guard self.mintTracker.shouldMint(sessionValue: sessionValue, keyAlreadyStored: self.keyId != nil) else { return }
-            await self.mint(sessionCookieHeader: "fw_session=\(sessionValue)", sessionValue: sessionValue)
+            // Once per new session; whether to offer (key already here, Face ID sign-in, snoozed, …)
+            // is FaceIDOfferPolicy's call, so every suppression shows up in the diagnostics.
+            guard self.mintTracker.shouldMint(sessionValue: sessionValue, keyAlreadyStored: false) else { return }
+            await self.offerAfterSignIn(sessionValue: sessionValue)
         }
     }
 
@@ -208,6 +214,7 @@ final class DeviceSignIn {
 
         do {
             let cookie = try await exchange(stored)
+            faceIDSessionValue = cookie.value
             LaunchPhaseLog.mark("device-signin-ok")
             return .signedIn(cookie: cookie)
         } catch DeviceSignInError.keyInvalid {
@@ -273,8 +280,125 @@ final class DeviceSignIn {
 
     // MARK: - Minting (brief: "after any successful sign-in inside the native app ... with no key stored yet")
 
-    private func mint(sessionCookieHeader: String, sessionValue: String) async {
-        guard let enrolContext = await approveFaceIDForMint(sessionValue: sessionValue) else { return }
+    /// How a server mint + Keychain store ended (shared by the offer and Profile paths).
+    enum MintOutcome: Equatable {
+        case minted
+        /// 403 reauth_required: the session isn't a fresh full sign-in (Profile, long after signing in).
+        case reauthRequired
+        case failed
+    }
+
+    /// Right after a sign-in (a session this launch hadn't seen): the "Sign in with Face ID next
+    /// time?" card (FaceIDOfferSheet), when FaceIDOfferPolicy says so. "Turn on Face ID" runs the
+    /// enrol (Apple's one-time permission prompt the first time, then Face ID), mints and stores the
+    /// key with that same context, and shows "Face ID is on ✓". "Not now" snoozes for 30 days.
+    private func offerAfterSignIn(sessionValue: String) async {
+        let header = "fw_session=\(sessionValue)"
+        // A network failure earlier this session already passed Face ID: just retry the mint,
+        // quietly (the card closed when the first try failed).
+        if let approved = approvedEnrol, approved.sessionValue == sessionValue {
+            _ = await mintAndStore(sessionCookieHeader: header, sessionValue: sessionValue, context: approved.context)
+            return
+        }
+
+        let context = Self.enrolContext()
+        var canError: NSError?
+        let canEvaluate = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError)
+        let decision = FaceIDOfferPolicy.decide(
+            sessionFromFaceID: sessionValue == faceIDSessionValue,
+            keyStored: keyId != nil,
+            canEvaluateCode: canEvaluate ? nil : canError?.code,
+            shownThisLaunch: offerShownThisLaunch,
+            noticeVisible: FaceIDOffNotice.shared.isVisible,
+            snoozedUntil: UserDefaults.standard.object(forKey: Self.offerSnoozeKey) as? Date,
+            now: Date()
+        )
+        if case .suppress(let reason) = decision {
+            LaunchPhaseLog.mark("faceid-offer-suppressed", "reason=\(reason)")
+            return
+        }
+
+        offerShownThisLaunch = true
+        LaunchPhaseLog.mark("faceid-offer-shown")
+        guard await FaceIDOffer.shared.ask() else {
+            UserDefaults.standard.set(FaceIDOfferPolicy.snoozeUntil(from: Date()), forKey: Self.offerSnoozeKey)
+            LaunchPhaseLog.mark("faceid-offer-declined", "snoozed 30 days")
+            return
+        }
+        LaunchPhaseLog.mark("faceid-offer-accepted")
+
+        switch await evaluateEnrol(context: context, canError: canError) {
+        case .mint:
+            approvedEnrol = (sessionValue, context)
+            if await mintAndStore(sessionCookieHeader: header, sessionValue: sessionValue, context: context) == .minted {
+                FaceIDOffer.shared.confirmThenDismiss()
+            } else {
+                FaceIDOffer.shared.dismiss()
+            }
+        case .declined:
+            FaceIDOffer.shared.dismiss()
+        case .declinedShowNotice:
+            FaceIDOffer.shared.dismiss()
+            FaceIDOffNotice.shared.show(context: "offer")
+        }
+    }
+
+    /// Profile -> Security's "Turn on Face ID for this iPhone" (the page's
+    /// `{type:'enableFaceIDSignIn'}`): the person asked, so no offer card, snooze or once-a-launch
+    /// rule — straight to Face ID. Answers with a code the page turns into words
+    /// (apps/web nativeFaceIDEnrolErrorMessage).
+    func enrolFromProfile(sessionValue: String?) async -> (ok: Bool, code: String?) {
+        await prepared?.value
+        if keyId != nil { return (true, nil) }
+        guard let sessionValue else { return (false, "failed") }
+        let context = Self.enrolContext()
+        var canError: NSError?
+        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError),
+           FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: canError?.code) {
+            LaunchPhaseLog.mark("key-mint-skipped", "profile: no Face ID LAError=\(canError?.code ?? 0)")
+            return (false, "unavailable")
+        }
+        LaunchPhaseLog.mark("faceid-enrol-from-profile")
+        switch await evaluateEnrol(context: context, canError: canError) {
+        case .declined:
+            return (false, "cancelled")
+        case .declinedShowNotice:
+            FaceIDOffNotice.shared.show(context: "profile")
+            return (false, "denied")
+        case .mint:
+            switch await mintAndStore(sessionCookieHeader: "fw_session=\(sessionValue)", sessionValue: sessionValue, context: context) {
+            case .minted: return (true, nil)
+            case .reauthRequired: return (false, "reauth_required")
+            case .failed: return (false, "failed")
+            }
+        }
+    }
+
+    private static func enrolContext() -> LAContext {
+        let context = LAContext()
+        context.localizedReason = enrolReason
+        context.localizedFallbackTitle = ""
+        return context
+    }
+
+    /// The Face ID step of turning it on — Apple's one-time "Allow Face ID?" prompt the first time.
+    /// Real-device bug this keeps fixed (build 57e550a): never gate this on canEvaluatePolicy's -6,
+    /// which iOS answers before the app has ever asked; only evaluatePolicy makes iOS ask.
+    private func evaluateEnrol(context: LAContext, canError: NSError?) async -> FaceIDEnrolPrompt.Result {
+        LaunchPhaseLog.mark("faceid-permission-prompt", canError.map { "canEvaluate LAError=\($0.code)" } ?? "canEvaluate ok")
+        var code: Int?
+        do {
+            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: Self.enrolReason)
+        } catch {
+            code = (error as NSError).code
+        }
+        LaunchPhaseLog.mark("faceid-permission-result", code.map { "LAError=\($0)" } ?? "ok")
+        return enrolPrompt.record(laErrorCode: code)
+    }
+
+    /// Server mint + Keychain store, using the context that already passed Face ID. A key is only
+    /// ever minted after Face ID has passed — one Face ID can't open would just be an orphan.
+    private func mintAndStore(sessionCookieHeader: String, sessionValue: String, context: LAContext) async -> MintOutcome {
         do {
             let csrfToken = try await Self.fetchCsrfToken(cookieHeader: sessionCookieHeader)
             var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/me/device-signin-keys"))
@@ -289,19 +413,20 @@ final class DeviceSignIn {
                 // reauth_required: this session isn't a fresh full sign-in (e.g. it came from a
                 // device key, or is too old) — expected and final for this session; no retry.
                 LaunchPhaseLog.mark("key-mint-refused", "HTTP 403")
-                return
+                approvedEnrol = nil
+                return .reauthRequired
             }
             guard (200 ..< 300).contains(status) else { throw DeviceSignInError.http(status) }
             struct Minted: Decodable { var id: String; var key: String }
             let minted = try JSONDecoder().decode(Minted.self, from: data)
 
             let stored = DeviceSigninKeyStore.StoredKey(keyId: minted.id, key: minted.key)
-            let saved = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored, context: enrolContext) }.value
+            let saved = await Task.detached(priority: .userInitiated) { DeviceSigninKeyStore.save(stored, context: context) }.value
             LaunchPhaseLog.mark("key-store", "save=\(saved.protectedStatus) id=\(saved.idStatus)")
             guard saved.ok else {
                 LaunchPhaseLog.mark("key-store-failed", "save=\(saved.protectedStatus) id=\(saved.idStatus)")
                 await Self.revokeOnServer(keyId: minted.id, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
-                return
+                return .failed
             }
             keyId = minted.id
             approvedEnrol = nil
@@ -310,50 +435,11 @@ final class DeviceSignIn {
                 orphanedKeyId = nil
                 await Self.revokeOnServer(keyId: orphan, cookieHeader: sessionCookieHeader, csrfToken: csrfToken)
             }
+            return .minted
         } catch {
             LaunchPhaseLog.mark("key-mint-failed", "\(error)")
             mintTracker.allowRetry(sessionValue: sessionValue)
-        }
-    }
-
-    /// Right after a sign-in with no key stored: ask once, with iOS's own one-time "Allow Face ID?"
-    /// prompt the first time, then Face ID itself. Returns the passed context, or nil to not mint.
-    /// Real-device bug this replaces (build 57e550a): minting was gated on canEvaluatePolicy, which
-    /// answered -6 before the app had ever evaluated anything, so iOS never asked and no key was
-    /// ever stored. A key is only minted once Face ID has actually passed — a key Face ID can't
-    /// open would only ever be an orphan on the server.
-    private func approveFaceIDForMint(sessionValue: String) async -> LAContext? {
-        if let approved = approvedEnrol, approved.sessionValue == sessionValue { return approved.context }
-        let context = LAContext()
-        context.localizedReason = Self.enrolReason
-        context.localizedFallbackTitle = ""
-        var canError: NSError?
-        if !context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canError),
-           FaceIDPrecheck.definitelyUnavailable(canEvaluateCode: canError?.code) {
-            LaunchPhaseLog.mark("key-mint-skipped", "no Face ID on this phone LAError=\(canError?.code ?? 0)")
-            return nil
-        }
-        guard enrolPrompt.mayAsk else {
-            LaunchPhaseLog.mark("key-mint-skipped", "declined earlier this launch")
-            return nil
-        }
-        LaunchPhaseLog.mark("faceid-permission-prompt", canError.map { "canEvaluate LAError=\($0.code)" } ?? "canEvaluate ok")
-        var code: Int?
-        do {
-            _ = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: Self.enrolReason)
-        } catch {
-            code = (error as NSError).code
-        }
-        LaunchPhaseLog.mark("faceid-permission-result", code.map { "LAError=\($0)" } ?? "ok")
-        switch enrolPrompt.record(laErrorCode: code) {
-        case .mint:
-            approvedEnrol = (sessionValue, context)
-            return context
-        case .declined:
-            return nil
-        case .declinedShowNotice:
-            FaceIDOffNotice.shared.show(context: "after sign-in LAError=\(code ?? 0)")
-            return nil
+            return .failed
         }
     }
 

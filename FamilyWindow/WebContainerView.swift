@@ -347,6 +347,21 @@ struct WebContainerView: UIViewRepresentable {
                 // Posted by the page BEFORE it calls /auth/logout (apps/web App.tsx handleLogout).
                 MainActor.assumeIsolated { DeviceSignIn.shared.userSignedOut() }
                 return
+            case "enableFaceIDSignIn":
+                // Profile -> Security's "Turn on Face ID for this iPhone".
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let sessionValue = await self.currentSessionCookieValue()
+                    let result = await DeviceSignIn.shared.enrolFromProfile(sessionValue: sessionValue)
+                    var payload: [String: Any] = ["ok": result.ok]
+                    if let code = result.code { payload["code"] = code }
+                    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                          let json = String(data: data, encoding: .utf8) else { return }
+                    _ = try? await self.webView?.evaluateJavaScript(
+                        "window.FamilyWindowNativeFaceIDResult && window.FamilyWindowNativeFaceIDResult(\(json));"
+                    )
+                }
+                return
             case "deviceSignInKeyRemoved":
                 if let keyId = body["keyId"] as? String {
                     MainActor.assumeIsolated { DeviceSignIn.shared.keyRemovedInProfile(keyId: keyId) }

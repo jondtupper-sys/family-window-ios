@@ -3,6 +3,7 @@ import SwiftUI
 struct RootView: View {
     @StateObject private var signInBridge = SignInBridge()
     @ObservedObject private var faceIDOffNotice = FaceIDOffNotice.shared
+    @ObservedObject private var faceIDOffer = FaceIDOffer.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var hasFailed = false
@@ -76,6 +77,12 @@ struct RootView: View {
                 FaceIDOffBanner(notice: faceIDOffNotice)
                     .frame(maxHeight: .infinity, alignment: .top)
                     .transition(reduceMotion ? .identity : .move(edge: .top).combined(with: .opacity))
+            }
+
+            // "Sign in with Face ID next time?" (FaceIDOfferSheet.swift), right after a sign-in.
+            if faceIDOffer.phase != .hidden {
+                FaceIDOfferSheet(offer: faceIDOffer)
+                    .transition(reduceMotion ? .identity : .opacity)
             }
 
             if showSplash {

@@ -257,4 +257,45 @@ final class DeviceSignInPolicyTests: XCTestCase {
         retry.recordSignInReload(at: t0)
         XCTAssertFalse(retry.shouldRetry(unauthorizedAt: t0.addingTimeInterval(SignInCookieRetry.windowSeconds + 1)), "too late")
     }
+
+    // MARK: - The "Sign in with Face ID next time?" offer
+
+    private func offer(
+        fromFaceID: Bool = false, keyStored: Bool = false, canEvaluate: Int? = nil,
+        shown: Bool = false, notice: Bool = false, snoozedUntil: Date? = nil, now: Date = Date()
+    ) -> FaceIDOfferPolicy.Decision {
+        FaceIDOfferPolicy.decide(
+            sessionFromFaceID: fromFaceID, keyStored: keyStored, canEvaluateCode: canEvaluate,
+            shownThisLaunch: shown, noticeVisible: notice, snoozedUntil: snoozedUntil, now: now
+        )
+    }
+
+    func testOffersAfterAFreshSignInWithNoKey() {
+        XCTAssertEqual(offer(), .offer)
+        // -6 before the app has ever asked is exactly when the offer must still appear.
+        XCTAssertEqual(offer(canEvaluate: LAError.Code.biometryNotAvailable.rawValue), .offer)
+    }
+
+    func testNeverOnAFaceIDSignInOrWithAKeyStored() {
+        XCTAssertEqual(offer(fromFaceID: true), .suppress(reason: "faceid-signin"))
+        XCTAssertEqual(offer(keyStored: true), .suppress(reason: "key-present"))
+    }
+
+    func testNotOnAPhoneWithoutFaceID() {
+        XCTAssertEqual(offer(canEvaluate: LAError.Code.biometryNotEnrolled.rawValue), .suppress(reason: "no-faceid LAError=-7"))
+        XCTAssertEqual(offer(canEvaluate: LAError.Code.passcodeNotSet.rawValue), .suppress(reason: "no-faceid LAError=-5"))
+    }
+
+    func testOnceALaunchAndNeverOverTheNotice() {
+        XCTAssertEqual(offer(shown: true), .suppress(reason: "shown-this-launch"))
+        XCTAssertEqual(offer(notice: true), .suppress(reason: "notice-visible"))
+    }
+
+    func testNotNowSnoozesForThirtyDays() {
+        let now = Date()
+        let until = FaceIDOfferPolicy.snoozeUntil(from: now)
+        XCTAssertEqual(until.timeIntervalSince(now), 30 * 24 * 60 * 60, accuracy: 1)
+        XCTAssertEqual(offer(snoozedUntil: until, now: now.addingTimeInterval(29 * 24 * 60 * 60)), .suppress(reason: "snoozed"))
+        XCTAssertEqual(offer(snoozedUntil: until, now: now.addingTimeInterval(31 * 24 * 60 * 60)), .offer)
+    }
 }

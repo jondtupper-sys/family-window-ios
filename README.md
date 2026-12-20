@@ -974,6 +974,15 @@ session. Server side, migration and threat model: `../family-window` (`routes/de
   a silent passkey fall-back. A native banner (`FaceIDOffNotice.swift`) says "Face ID is turned off
   for Family Window. Turn it on in Settings › Apps › Family Window › Face ID." with an Open Settings
   button. The key is kept.
+- **The offer** (Jon, 2026-12-20: "ask if they want to enable Face ID ... as easy as possible"):
+  right after a sign-in (password + code, invite, passkey) on a phone with Face ID and no key, a
+  native card (`FaceIDOfferSheet.swift`) asks "Sign in with Face ID next time?". "Turn on Face ID"
+  runs the enrol above and shows "Face ID is on ✓"; "Not now" snoozes it on this phone for 30
+  days (UserDefaults `fw.faceIdOfferSnoozedUntil`). `FaceIDOfferPolicy` decides: never on a Face ID
+  sign-in or with a key stored, once per launch, never over the Face ID notice. Profile → Security
+  → "Turn on Face ID for this iPhone" (`{type:'enableFaceIDSignIn'}`) works any time within ~10
+  minutes of signing in (the server's mint rule). Marks: `faceid-offer-shown` / `-accepted` /
+  `-declined` / `-suppressed reason=…`, `faceid-enrol-from-profile`.
 - **"Sign in with Face ID" button**: with a key, Face ID only; the passkey sheet only when there's
   no key, it's invalid, or Face ID changed/locked out. A cancel shows no error.
 - **Reinstall**: on `firstLaunchAfterInstall` a leftover key is deleted, and revoked on the server
