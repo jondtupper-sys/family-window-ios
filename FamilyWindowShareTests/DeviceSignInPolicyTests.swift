@@ -212,4 +212,49 @@ final class DeviceSignInPolicyTests: XCTestCase {
         tracker.snapshotAtLaunch(sessionValue: nil)
         XCTAssertFalse(tracker.shouldMint(sessionValue: "new", keyAlreadyStored: true))
     }
+
+    // MARK: - Handing the session to the web view (cold-launch cookie race, 2026-12-20)
+
+    private func cookie(_ value: String, secure: Bool = true) -> HTTPCookie {
+        var props: [HTTPCookiePropertyKey: Any] = [.name: "fw_session", .value: value, .domain: "family.tuppernet.co.uk", .path: "/"]
+        if secure { props[.secure] = "TRUE" }
+        return HTTPCookie(properties: props)!
+    }
+
+    func testSessionCookieKeepsTheServersAttributes() {
+        let url = URL(string: "https://family.tuppernet.co.uk/api/v1/auth/device-signin")!
+        let headers = ["Set-Cookie": "fw_session=abc123; Path=/; HttpOnly; SameSite=Lax; Max-Age=7776000; Secure"]
+        let parsed = SessionCookieHandoff.sessionCookie(fromResponseHeaders: headers, url: url)
+        XCTAssertEqual(parsed?.value, "abc123")
+        XCTAssertEqual(parsed?.path, "/")
+        XCTAssertEqual(parsed?.domain, "family.tuppernet.co.uk")
+        XCTAssertEqual(parsed?.isSecure, true)
+        XCTAssertEqual(parsed?.isHTTPOnly, true)
+        XCTAssertNotNil(parsed?.expiresDate, "Max-Age must survive — a bare name=value would make it a session cookie")
+    }
+
+    func testCheckFindsTheNewCookieAndFlagsStaleOnes() {
+        let (ok, okStale) = SessionCookieHandoff.check(storeCookies: [cookie("new")], expectedValue: "new")
+        XCTAssertEqual(ok, .init(present: true, staleCount: 0))
+        XCTAssertTrue(okStale.isEmpty)
+
+        let (mixed, stale) = SessionCookieHandoff.check(storeCookies: [cookie("old"), cookie("new")], expectedValue: "new")
+        XCTAssertEqual(mixed, .init(present: true, staleCount: 1))
+        XCTAssertEqual(stale.map(\.value), ["old"])
+
+        let (missing, _) = SessionCookieHandoff.check(storeCookies: [cookie("old")], expectedValue: "new")
+        XCTAssertFalse(missing.present)
+    }
+
+    func testRetryOnlyOnceAndOnlyJustAfterASignIn() {
+        var retry = SignInCookieRetry()
+        let t0 = Date()
+        XCTAssertFalse(retry.shouldRetry(unauthorizedAt: t0), "no sign-in yet")
+        retry.recordSignInReload(at: t0)
+        XCTAssertTrue(retry.shouldRetry(unauthorizedAt: t0.addingTimeInterval(1)))
+        XCTAssertFalse(retry.shouldRetry(unauthorizedAt: t0.addingTimeInterval(1.5)), "once per sign-in")
+
+        retry.recordSignInReload(at: t0)
+        XCTAssertFalse(retry.shouldRetry(unauthorizedAt: t0.addingTimeInterval(SignInCookieRetry.windowSeconds + 1)), "too late")
+    }
 }

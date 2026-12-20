@@ -10,8 +10,8 @@ import UIKit
 @MainActor
 final class NativePasskeyAuth: NSObject {
     enum Outcome {
-        /// A real session cookie, ready to hand to the WKWebView's cookie store.
-        case signedIn(cookieHeader: String)
+        /// The `fw_session` cookie exactly as the server set it, ready for the WKWebView's cookie store.
+        case signedIn(cookie: HTTPCookie)
         /// Didn't sign in. `code` is NativePasskeyErrorReporting's classification
         /// (`no_credential`, `not_associated`, `unknown_credential`, `failed`) — what the page
         /// uses to choose friendly words (or, for the automatic attempt, to say nothing at all);
@@ -57,9 +57,9 @@ final class NativePasskeyAuth: NSObject {
                 signature: credential.signature,
                 userHandle: credential.userID
             )
-            let cookieHeader = try await submitLogin(flowId: optionsResponse.flowId, response: response)
+            let cookie = try await submitLogin(flowId: optionsResponse.flowId, response: response)
             LaunchPhaseLog.mark("passkey-signin-ok")
-            return .signedIn(cookieHeader: cookieHeader)
+            return .signedIn(cookie: cookie)
         } catch {
             let detail = NativePasskeyErrorReporting.describe(error)
             let code = NativePasskeyErrorReporting.code(for: error)
@@ -115,7 +115,7 @@ final class NativePasskeyAuth: NSObject {
         }
     }
 
-    private func submitLogin(flowId: String, response: AuthenticationResponseJSON) async throws -> String {
+    private func submitLogin(flowId: String, response: AuthenticationResponseJSON) async throws -> HTTPCookie {
         var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/auth/passkey/login"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -133,11 +133,10 @@ final class NativePasskeyAuth: NSObject {
         else {
             throw NativePasskeyError.message("no response headers on passkey/login")
         }
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: setCookieFields, for: url)
-        guard let sessionCookie = cookies.first(where: { $0.name == "fw_session" }) else {
+        guard let sessionCookie = SessionCookieHandoff.sessionCookie(fromResponseHeaders: setCookieFields, url: url) else {
             throw NativePasskeyError.message("passkey/login succeeded but no fw_session cookie came back")
         }
-        return "\(sessionCookie.name)=\(sessionCookie.value)"
+        return sessionCookie
     }
 
     private static func throwIfNotOK(_ response: URLResponse, data: Data) throws {

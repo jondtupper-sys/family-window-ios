@@ -29,7 +29,8 @@ final class DeviceSignIn {
     static let enrolReason = "Turn on Face ID to sign in to Family Window next time"
 
     enum Outcome {
-        case signedIn(cookieHeader: String)
+        /// The `fw_session` cookie exactly as the server set it (SessionCookieHandoff).
+        case signedIn(cookie: HTTPCookie)
         /// No key on this phone — the caller runs the existing automatic passkey attempt.
         case noKey
         /// The key couldn't be used (Face ID gone/locked out, or the server says it's no longer
@@ -206,9 +207,9 @@ final class DeviceSignIn {
         }
 
         do {
-            let cookieHeader = try await exchange(stored)
+            let cookie = try await exchange(stored)
             LaunchPhaseLog.mark("device-signin-ok")
-            return .signedIn(cookieHeader: cookieHeader)
+            return .signedIn(cookie: cookie)
         } catch DeviceSignInError.keyInvalid {
             LaunchPhaseLog.mark("device-signin-failed", "code=device_key_invalid")
             deleteLocalKey(reason: "server-invalid")
@@ -250,7 +251,7 @@ final class DeviceSignIn {
         }
     }
 
-    private func exchange(_ stored: DeviceSigninKeyStore.StoredKey) async throws -> String {
+    private func exchange(_ stored: DeviceSigninKeyStore.StoredKey) async throws -> HTTPCookie {
         var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent("/api/v1/auth/device-signin"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -265,9 +266,9 @@ final class DeviceSignIn {
         if DeviceSignInServerResponse.isDeviceKeyInvalid(status: http.statusCode, body: data) { throw DeviceSignInError.keyInvalid }
         guard (200 ..< 300).contains(http.statusCode) else { throw DeviceSignInError.http(http.statusCode) }
         guard let url = http.url, let fields = http.allHeaderFields as? [String: String],
-              let cookie = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url).first(where: { $0.name == "fw_session" })
+              let cookie = SessionCookieHandoff.sessionCookie(fromResponseHeaders: fields, url: url)
         else { throw DeviceSignInError.noCookie }
-        return "\(cookie.name)=\(cookie.value)"
+        return cookie
     }
 
     // MARK: - Minting (brief: "after any successful sign-in inside the native app ... with no key stored yet")

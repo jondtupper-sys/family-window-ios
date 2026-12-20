@@ -313,6 +313,11 @@ struct WebContainerView: UIViewRepresentable {
                 if let body = message.body as? [String: Any], body["kind"] as? String == "app-rendered" {
                     markRendered(detail: body["detail"] as? String ?? "")
                 }
+                // The page's own boot milestone (apps/web App.tsx refreshMe -> markNativeBootPhase).
+                if let body = message.body as? [String: Any], body["kind"] as? String == "phase",
+                   (body["detail"] as? String)?.hasPrefix("me-failed unauthorized") == true {
+                    handlePageUnauthorized()
+                }
             case "fwNative":
                 handleNativeMessage(message)
             default:
@@ -468,8 +473,8 @@ struct WebContainerView: UIViewRepresentable {
             let auth = NativePasskeyAuth()
             let outcome = await auth.run(auto: auto, anchorWindow: window)
             switch outcome {
-            case .signedIn(let cookieHeader):
-                await applySessionCookie(cookieHeader)
+            case .signedIn(let cookie):
+                await applySessionCookie(cookie)
             case .failed(let code, let reason):
                 // The page decides what (if anything) to show from `code` + `auto` — never the raw
                 // reason; the automatic attempt shows nothing at all (brief).
@@ -523,8 +528,8 @@ struct WebContainerView: UIViewRepresentable {
         @MainActor
         private func runAutomaticSignIn() async {
             switch await DeviceSignIn.shared.signIn() {
-            case .signedIn(let cookieHeader):
-                await applySessionCookie(cookieHeader)
+            case .signedIn(let cookie):
+                await applySessionCookie(cookie)
             case .noKey, .fallbackToPasskey:
                 await runNativePasskey(auto: true)
             case .cancelled(let detail):
@@ -544,8 +549,8 @@ struct WebContainerView: UIViewRepresentable {
         @MainActor
         private func runManualSignIn() async {
             switch await DeviceSignIn.shared.signIn() {
-            case .signedIn(let cookieHeader):
-                await applySessionCookie(cookieHeader)
+            case .signedIn(let cookie):
+                await applySessionCookie(cookie)
             case .noKey, .fallbackToPasskey:
                 await runNativePasskey(auto: false)
             case .cancelled(let detail):
@@ -624,21 +629,56 @@ struct WebContainerView: UIViewRepresentable {
         /// in." Setting it into this same shared cookie store is also what makes
         /// `cookiesDidChange` fire below, same as an ordinary form sign-in — SignInBridge mints
         /// the upload token exactly the same way either way, with no extra code needed here.
-        private func applySessionCookie(_ cookieHeader: String) async {
-            guard let webView,
-                  let url = webView.url ?? URL(string: AppConfig.baseURL.absoluteString),
-                  let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": cookieHeader], for: url).first
-            else {
-                WebDiagnostics.log.error("couldn't parse/apply the native session cookie")
-                return
-            }
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
-                    continuation.resume()
-                }
-            }
+        ///
+        /// Real-device bug (2026-12-20 09:27, SessionCookieHandoff explains): reloading straight after
+        /// setCookie on a cold launch let the page's first `/me` go out without the new session. So:
+        /// the server's own cookie (all attributes), stale `fw_session`s deleted, set -> verify with
+        /// getAllCookies -> set again, up to ~1s, and only then reload. SignInCookieRetry is the
+        /// safety net if the page still comes back unauthorized.
+        private func applySessionCookie(_ cookie: HTTPCookie) async {
+            lastSignInCookie = cookie
+            await injectVerifiedSessionCookie(cookie)
+            guard let webView else { return }
+            signInCookieRetry.recordSignInReload(at: Date())
+            LaunchPhaseLog.mark("reload-after-signin")
             webView.reload()
             NativePushNotifications.requestPermissionAfterSignIn()
+        }
+
+        /// The last natively-obtained session cookie, for the one safety-net retry.
+        private var lastSignInCookie: HTTPCookie?
+        private var signInCookieRetry = SignInCookieRetry()
+
+        private func injectVerifiedSessionCookie(_ cookie: HTTPCookie) async {
+            guard let webView else { return }
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            for attempt in 1 ... SessionCookieHandoff.maxAttempts {
+                await store.setCookie(cookie)
+                let (check, stale) = SessionCookieHandoff.check(storeCookies: await store.allCookies(), expectedValue: cookie.value)
+                for old in stale { await store.deleteCookie(old) }
+                if check.present && check.staleCount == 0 {
+                    LaunchPhaseLog.mark("cookie-set", "ok")
+                    LaunchPhaseLog.mark("cookie-verified", "attempts=\(attempt)")
+                    return
+                }
+                if attempt < SessionCookieHandoff.maxAttempts {
+                    try? await Task.sleep(nanoseconds: SessionCookieHandoff.attemptDelayNanoseconds)
+                }
+            }
+            LaunchPhaseLog.mark("cookie-set", "fail attempts=\(SessionCookieHandoff.maxAttempts)")
+        }
+
+        /// The page booted after a native sign-in and `/me` said 401 anyway: put the same cookie
+        /// back and reload once — no new Face ID scan.
+        private func handlePageUnauthorized() {
+            guard let cookie = lastSignInCookie, signInCookieRetry.shouldRetry(unauthorizedAt: Date()) else { return }
+            LaunchPhaseLog.mark("signin-cookie-retry")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.injectVerifiedSessionCookie(cookie)
+                LaunchPhaseLog.mark("reload-after-signin", "retry")
+                self.webView?.reload()
+            }
         }
 
         /// `reason` is what the page may show as-is — deliberately never the raw NSError: absent
