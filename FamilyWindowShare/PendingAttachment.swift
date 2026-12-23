@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import OSLog
 import UniformTypeIdentifiers
@@ -20,6 +21,9 @@ struct PendingAttachment: Identifiable {
     var filename: String
     var mimeType: String
     var isVideo: Bool
+    /// Videos only: the clip's length from the file itself (`AVURLAsset`), for the frame's
+    /// 3-minute limit (`ShareVideoLimit`). Nil for photos, or when it can't be read.
+    var durationSeconds: Double? = nil
     var suggestedEventDate: EventDate
     var suggestedPlace: String
 
@@ -37,7 +41,10 @@ struct PendingAttachment: Identifiable {
 
         var eventDate = EventDate.none
         var place = ""
-        if !isVideo {
+        var durationSeconds: Double?
+        if isVideo {
+            durationSeconds = await videoDuration(at: destURL)
+        } else {
             let exif = PhotoExif.read(at: destURL)
             eventDate = exif.eventDate
             if let lat = exif.lat, let lon = exif.lon {
@@ -50,8 +57,20 @@ struct PendingAttachment: Identifiable {
             filename: destURL.lastPathComponent,
             mimeType: mimeType,
             isVideo: isVideo,
+            durationSeconds: durationSeconds,
             suggestedEventDate: eventDate,
             suggestedPlace: place
         )
+    }
+
+    /// Reads only the container's header (no decoding), so it's quick even for a long clip.
+    private static func videoDuration(at url: URL) async -> Double? {
+        do {
+            let seconds = try await AVURLAsset(url: url).load(.duration).seconds
+            return seconds.isFinite && seconds > 0 ? seconds : nil
+        } catch {
+            log.error("couldn't read the video's duration: \(String(describing: error), privacy: .public)")
+            return nil
+        }
     }
 }

@@ -20,6 +20,7 @@ struct ShareSheetView: View {
 
     init(
         attachments: [PendingAttachment],
+        tooLongMessages: [String] = [],
         onDone: @escaping () -> Void,
         onCancel: @escaping () -> Void,
         onOpenHostApp: @escaping () -> Void,
@@ -27,7 +28,7 @@ struct ShareSheetView: View {
         debugPresetSearchText: String? = nil,
         debugPresetSelectedNames: [String] = []
     ) {
-        _model = StateObject(wrappedValue: ShareSheetViewModel(attachments: attachments))
+        _model = StateObject(wrappedValue: ShareSheetViewModel(attachments: attachments, tooLongMessages: tooLongMessages))
         self.onDone = onDone
         self.onCancel = onCancel
         self.onOpenHostApp = onOpenHostApp
@@ -155,6 +156,10 @@ private struct ReadySheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if !model.tooLongMessages.isEmpty {
+                        TooLongNotice(messages: model.tooLongMessages)
+                    }
+
                     ThumbnailStrip(attachments: model.attachments, onRemove: model.removeAttachment)
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -586,5 +591,28 @@ private struct FailedView: View {
             Spacer()
         }
         .padding()
+    }
+}
+
+/// Videos left out for being over the frame's length limit — the web share wizard's exact words.
+private struct TooLongNotice: View {
+    let messages: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(GoldenHour.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(GoldenHour.card)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(GoldenHour.danger, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal)
+        .accessibilityElement(children: .combine)
     }
 }

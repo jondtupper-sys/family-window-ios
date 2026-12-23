@@ -29,12 +29,19 @@ final class ShareViewController: UIViewController {
             // identically to "nothing happens" from the person using it.
             ShareDiagnostics.log.error("all \(providers.count) attachment(s) failed to load — see earlier PendingAttachment errors")
         }
-        presentShareSheet(with: attachments)
+        // Too-long videos stop here, before anything uploads (the frame's 3-minute limit,
+        // ShareVideoLimit); everything else shared alongside them still goes.
+        let (accepted, tooLong) = ShareVideoLimit.partition(attachments, isVideo: { $0.isVideo }, duration: { $0.durationSeconds })
+        if !tooLong.isEmpty {
+            ShareDiagnostics.log.info("left out \(tooLong.count) video(s) over the length limit")
+        }
+        presentShareSheet(with: accepted, tooLongMessages: tooLong)
     }
 
-    private func presentShareSheet(with attachments: [PendingAttachment]) {
+    private func presentShareSheet(with attachments: [PendingAttachment], tooLongMessages: [String]) {
         let shareView = ShareSheetView(
             attachments: attachments,
+            tooLongMessages: tooLongMessages,
             onDone: { [weak self] in
                 self?.extensionContext?.completeRequest(returningItems: nil)
             },

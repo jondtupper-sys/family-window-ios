@@ -17,6 +17,8 @@ final class ShareSheetViewModel: ObservableObject {
 
     @Published var stage: Stage = .checkingToken
     @Published private(set) var attachments: [PendingAttachment]
+    /// One line per video left out for being over the frame's 3-minute limit (ShareVideoLimit).
+    let tooLongMessages: [String]
     @Published var knownPeople: [Person] = []
     @Published var searchText: String = ""
     @Published var selectedPeople: [Person] = []
@@ -32,8 +34,9 @@ final class ShareSheetViewModel: ObservableObject {
 
     private var token: KeychainStore.DeviceToken?
 
-    init(attachments: [PendingAttachment]) {
+    init(attachments: [PendingAttachment], tooLongMessages: [String] = []) {
         self.attachments = attachments
+        self.tooLongMessages = tooLongMessages
     }
 
     func removeAttachment(_ attachment: PendingAttachment) {
