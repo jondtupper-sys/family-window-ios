@@ -58,4 +58,16 @@ final class ReleaseReadinessTests: XCTestCase {
             XCTAssertEqual(DiagnosticsRedaction.scrub(text), text, text)
         }
     }
+
+    // MARK: - Push token follows whoever is signed in
+
+    func testTokenIsResentForEveryNewSessionOnly() {
+        var tracker = PushSessionTracker()
+        XCTAssertFalse(tracker.shouldResubmit(sessionValue: nil), "signed out: nothing to send")
+        XCTAssertTrue(tracker.shouldResubmit(sessionValue: "kathryn-1"))
+        XCTAssertFalse(tracker.shouldResubmit(sessionValue: "kathryn-1"), "same session: already sent")
+        XCTAssertFalse(tracker.shouldResubmit(sessionValue: nil), "signed out")
+        XCTAssertTrue(tracker.shouldResubmit(sessionValue: "sarah-1"), "phone handed to someone else")
+        XCTAssertTrue(tracker.shouldResubmit(sessionValue: "kathryn-2"), "signed back in")
+    }
 }

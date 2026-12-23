@@ -90,6 +90,10 @@ struct WebContainerView: UIViewRepresentable {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(refreshDeviceSignInBridge), name: DeviceSignIn.keyIdChanged, object: nil
             )
+            // Same for the push token, which Sign out names in /auth/logout.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(refreshDeviceSignInBridge), name: NativePushNotifications.tokenChanged, object: nil
+            )
             NotificationCenter.default.addObserver(
                 self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil
             )
@@ -183,7 +187,8 @@ struct WebContainerView: UIViewRepresentable {
         private func installUserScripts(on controller: WKUserContentController) {
             controller.addUserScript(WebDiagnostics.forwardingScript)
             controller.addUserScript(WebDiagnostics.renderDetectionScript)
-            controller.addUserScript(NativePasskeyBridge.bridgeScript(deviceSignInKeyId: MainActor.assumeIsolated { DeviceSignIn.shared.keyId }))
+            let (keyId, apnsToken) = MainActor.assumeIsolated { (DeviceSignIn.shared.keyId, NativePushNotifications.latestTokenHex) }
+            controller.addUserScript(NativePasskeyBridge.bridgeScript(deviceSignInKeyId: keyId, apnsToken: apnsToken))
         }
 
         /// The device sign-in key was minted or deleted: swap the document-start bridge script (for
@@ -194,8 +199,8 @@ struct WebContainerView: UIViewRepresentable {
             let controller = webView.configuration.userContentController
             controller.removeAllUserScripts()
             installUserScripts(on: controller)
-            let keyId = MainActor.assumeIsolated { DeviceSignIn.shared.keyId }
-            webView.evaluateJavaScript(NativePasskeyBridge.liveKeyIdUpdate(deviceSignInKeyId: keyId), completionHandler: nil)
+            let (keyId, apnsToken) = MainActor.assumeIsolated { (DeviceSignIn.shared.keyId, NativePushNotifications.latestTokenHex) }
+            webView.evaluateJavaScript(NativePasskeyBridge.liveKeyIdUpdate(deviceSignInKeyId: keyId, apnsToken: apnsToken), completionHandler: nil)
         }
 
         func tearDownWebView() {
@@ -824,7 +829,11 @@ struct WebContainerView: UIViewRepresentable {
             // mints the Face ID key; the session cookie vanishing is a sign-out.
             cookieStore.getAllCookies { cookies in
                 let value = cookies.first(where: { $0.name == "fw_session" })?.value
-                Task { @MainActor in DeviceSignIn.shared.cookieJarChanged(sessionValue: value) }
+                Task { @MainActor in
+                    DeviceSignIn.shared.cookieJarChanged(sessionValue: value)
+                    // A new sign-in registers this phone's push token for whoever it is.
+                    NativePushNotifications.sessionCookieObserved(value)
+                }
             }
         }
     }

@@ -33,8 +33,21 @@ enum NativePushNotifications {
     }
 
     /// The most recent APNs token this launch, kept so it can be (re)submitted once a session
-    /// exists — APNs can hand it over before anyone has signed in.
-    private static var latestTokenHex: String?
+    /// exists — APNs can hand it over before anyone has signed in. Also shown to the page
+    /// (window.FamilyWindowNative.apnsToken) so Sign out can name it in /auth/logout and the server
+    /// stops this person's notifications on this phone.
+    private(set) static var latestTokenHex: String? {
+        didSet { if latestTokenHex != oldValue { NotificationCenter.default.post(name: tokenChanged, object: nil) } }
+    }
+    nonisolated static let tokenChanged = Notification.Name("fw.apnsTokenChanged")
+    private static var sessionTracker = PushSessionTracker()
+
+    /// Every cookie-jar change (WebContainerView.Coordinator): a NEW session — someone just signed
+    /// in — re-registers this phone's token for them (PushSessionTracker explains why).
+    static func sessionCookieObserved(_ sessionValue: String?) {
+        guard sessionTracker.shouldResubmit(sessionValue: sessionValue) else { return }
+        submitLatestTokenIfAny()
+    }
 
     /// Apple: call registerForRemoteNotifications on *every* launch — the token can change
     /// (restore, reinstall, OS update), and the first version only ever registered once, right

@@ -37,3 +37,18 @@ enum ApsEnvironment {
         return entitlements["aps-environment"] as? String
     }
 }
+
+/// When the app must (re)send its push token: every time a NEW session appears in the cookie jar
+/// (any sign-in — password + code, passkey, Face ID, invite). Signing out deletes the token on the
+/// server (family-window routes/auth.ts /logout), and a phone handed to someone else must register
+/// for THEM, so a token sent once per install is not enough. The first session seen at launch
+/// counts too (cheap; the server just re-binds it to that session).
+struct PushSessionTracker {
+    private var lastSession: String?
+
+    mutating func shouldResubmit(sessionValue: String?) -> Bool {
+        guard let sessionValue, sessionValue != lastSession else { return false }
+        lastSession = sessionValue
+        return true
+    }
+}

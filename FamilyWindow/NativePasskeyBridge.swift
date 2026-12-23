@@ -51,17 +51,19 @@ import WebKit
 ///   - **Push**: the page can optionally post `{type:'enableNotifications'}` to trigger the same
 ///     permission prompt native already shows automatically right after a successful sign-in
 ///     (NativePushNotifications.swift) — no callback message, iOS's own system sheet is the UI.
+///     `apnsToken` (hex or null) is this phone's push token: Sign out sends it with /auth/logout
+///     so the server stops this person's notifications on this phone.
 ///     A tapped notification calls `window.FamilyWindowNativeOpenItem({itemId})` once the page
 ///     has rendered; if the page doesn't define it, native loads `/?item=<itemId>` instead.
 enum NativePasskeyBridge {
     /// Rebuilt whenever the device sign-in key changes (a user script is fixed once added, so the
     /// Coordinator swaps it — see refreshDeviceSignInBridge — for the next page load).
-    static func bridgeScript(deviceSignInKeyId: String?) -> WKUserScript {
+    static func bridgeScript(deviceSignInKeyId: String?, apnsToken: String? = nil) -> WKUserScript {
         // The confirmation line reuses the existing fwDiagnostics handler (not a new concept) —
         // cheap, permanent evidence in os_log that the bridge actually loaded, both for this
         // worker's own verification and for anyone debugging a real report later.
         let source = """
-        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true, deviceSignIn: true, faceIdEnrol: true, deviceSignInKeyId: \(jsLiteral(deviceSignInKeyId)) };
+        window.FamilyWindowNative = { version: 1, passkey: true, passkeyRegister: true, picker: true, deviceSignIn: true, faceIdEnrol: true, deviceSignInKeyId: \(jsLiteral(deviceSignInKeyId)), apnsToken: \(jsLiteral(apnsToken)) };
         try { window.webkit.messageHandlers.fwDiagnostics.postMessage({ kind: 'native-bridge-loaded', detail: 'FamilyWindowNative installed' }); } catch (e) {}
         """
         return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -69,8 +71,8 @@ enum NativePasskeyBridge {
 
     /// Updates the already-loaded page in place (no reload) — e.g. a key minted right after a
     /// password sign-in, which never reloads the page.
-    static func liveKeyIdUpdate(deviceSignInKeyId: String?) -> String {
-        "if (window.FamilyWindowNative) { window.FamilyWindowNative.deviceSignInKeyId = \(jsLiteral(deviceSignInKeyId)); }"
+    static func liveKeyIdUpdate(deviceSignInKeyId: String?, apnsToken: String? = nil) -> String {
+        "if (window.FamilyWindowNative) { window.FamilyWindowNative.deviceSignInKeyId = \(jsLiteral(deviceSignInKeyId)); window.FamilyWindowNative.apnsToken = \(jsLiteral(apnsToken)); }"
     }
 
     /// A JSON-encoded string (or `null`) — never string interpolation of raw text into JS.
