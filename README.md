@@ -1017,6 +1017,16 @@ Jon's checklist: **`docs/testflight.md`** (no invites until he says go). What th
   bearer headers, JSON secret fields, 32+ hex runs).
 - Privacy-policy text for the public page: `docs/privacy-policy-draft.md` (not yet published).
 
+## Photos in share notifications (2026-12-23)
+
+"Kathryn shared a photo" pushes (server: family-window `apps/api/src/push/shareNotify.ts`) carry
+`mutable-content: 1` and `imageUrl`, a 15-minute signed link to that one item's thumbnail.
+`FamilyWindowNotifications/` is a Notification Service Extension (bundle
+`uk.co.tuppernet.familywindow.notifications`, no entitlements) that downloads it with no cookies
+and attaches it; `NotificationImagePolicy` (FamilyWindowShared, unit-tested) allows only https
+links to our own `/api/v1/push/thumb/`. A failed or slow download delivers the text as sent.
+Builds without this extension (TestFlight 20261223.1015) just show the text.
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

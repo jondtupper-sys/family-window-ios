@@ -50,7 +50,8 @@ no testers in it.
 5. **Distribute App** → **App Store Connect** → **Distribute** (on older Xcode: **Upload** →
    **Next**, leave "Upload your app's symbols" and "Manage version and build number" ticked,
    **Automatically manage signing** → **Next** → **Upload**).
-   - The **Share Extension** ("FamilyWindowShare") is inside the app — it's uploaded with it; you
+   - The **Share Extension** ("FamilyWindowShare") and the **notification extension**
+     ("FamilyWindowNotifications", puts the photo into "… shared a photo" notifications) are inside the app — it's uploaded with it; you
      don't do anything separately.
    - If Xcode asks about **signing**, choose **Automatically manage signing** and your team
      (6R76F5N4M8). If it says there's no distribution certificate, let it **create** one. If it

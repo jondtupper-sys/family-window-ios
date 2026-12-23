@@ -18,7 +18,7 @@ settings:
     # and the Share Extension (Apple rejects an upload whose extension's build differs). See
     # docs/testflight.md.
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "20261223.1015"
+    CURRENT_PROJECT_VERSION: "20261223.1138"
     DEVELOPMENT_TEAM: 6R76F5N4M8
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 
@@ -141,6 +141,8 @@ targets:
     dependencies:
       - target: FamilyWindowShare
         embed: true
+      - target: FamilyWindowNotifications
+        embed: true
 
   FamilyWindowShare:
     type: app-extension
@@ -190,6 +192,35 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: false
+
+  # Notification Service Extension (Jon, 2026-12-23: "bonus points if it shows the content in the
+  # notification"). iOS hands a push with `mutable-content: 1` to it first; it downloads the
+  # payload's signed thumbnail link and attaches the picture (NotificationService.swift). No
+  # capabilities or entitlements of its own — no App Group, no Keychain, no push entitlement (the
+  # app receives the push; the extension only edits it) — so automatic signing just needs the App
+  # ID, which Xcode registers on the first Archive/Run. Only the one pure policy file is shared.
+  FamilyWindowNotifications:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FamilyWindowNotifications
+      - path: FamilyWindowShared/NotificationImagePolicy.swift
+    info:
+      path: FamilyWindowNotifications/Info.plist
+      properties:
+        CFBundleDisplayName: Family Window
+        # Must equal the app's exactly, or App Store Connect rejects the upload.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: uk.co.tuppernet.familywindow.notifications
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: false
 
