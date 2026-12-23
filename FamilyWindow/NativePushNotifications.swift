@@ -87,17 +87,23 @@ enum NativePushNotifications {
         log.error("didFailToRegisterForRemoteNotifications: \(error.localizedDescription, privacy: .public)")
     }
 
-    /// Debug builds are always signed for the sandbox APNs environment, Release/App Store builds
-    /// for production — the common, pragmatic way to report this without parsing the embedded
-    /// provisioning profile at runtime. The server needs this to know which APNs environment to
-    /// actually send to (brief: "environment sandbox or production").
-    private static var environment: String {
-        #if DEBUG
-        "sandbox"
+    /// Which APNs host the server must use for this install's token — read from the
+    /// `aps-environment` the app was actually signed with (ApsEnvironment explains why that, and
+    /// not `#if DEBUG`, is the source of truth). Read once; it can't change while running.
+    private static let environment: String = {
+        let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision").flatMap { try? Data(contentsOf: $0) }
+        #if targetEnvironment(simulator)
+        let isSimulator = true
         #else
-        "production"
+        let isSimulator = false
         #endif
-    }
+        #if DEBUG
+        let isDebug = true
+        #else
+        let isDebug = false
+        #endif
+        return ApsEnvironment.environment(profileData: profile, isSimulator: isSimulator, isDebugBuild: isDebug)
+    }()
 
     private static func submit(deviceTokenHex: String) async {
         guard let (cookieHeader, csrfToken) = await CurrentSession.current() else {

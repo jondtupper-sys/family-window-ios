@@ -13,8 +13,12 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
+    # Version shown in TestFlight / the App Store. The build number below must go UP with every
+    # upload of the same version: scripts/bump-build.sh sets it (UTC date.time), shared by the app
+    # and the Share Extension (Apple rejects an upload whose extension's build differs). See
+    # docs/testflight.md.
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "20261223.946"
     DEVELOPMENT_TEAM: 6R76F5N4M8
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 
@@ -30,6 +34,11 @@ targets:
       path: FamilyWindow/Info.plist
       properties:
         CFBundleDisplayName: Family Window
+        # From the build settings above, not XcodeGen's literal "1"/"1.0" defaults — otherwise
+        # scripts/bump-build.sh would never reach the built app (found in the first Release archive).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only standard HTTPS (URLSession/WKWebView) — no export-compliance documents needed.
         ITSAppUsesNonExemptEncryption: false
         # Not a real Info.plist key Xcode populates on its own — this is the standard trick for
         # reading the team ID prefix at runtime (KeychainStore.swift), since kSecAttrAccessGroup
@@ -144,6 +153,9 @@ targets:
       path: FamilyWindowShare/Info.plist
       properties:
         CFBundleDisplayName: Family Window
+        # Must equal the app's exactly, or App Store Connect rejects the upload.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         AppIdentifierPrefix: $(AppIdentifierPrefix)
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

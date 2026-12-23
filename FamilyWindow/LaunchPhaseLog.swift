@@ -45,8 +45,11 @@ enum LaunchPhaseLog {
 
     static var elapsedMs: Int { Int(Date().timeIntervalSince(launchTime) * 1000) }
 
-    static func mark(_ phase: String, _ detail: String? = nil) {
+    static func mark(_ rawPhase: String, _ rawDetail: String? = nil) {
         let ms = elapsedMs
+        // Everything here can be uploaded (uploadPayload): never let a credential-shaped string through.
+        let phase = DiagnosticsRedaction.scrub(rawPhase)
+        let detail = rawDetail.map(DiagnosticsRedaction.scrub)
         let trimmed = detail.map { $0.count > 300 ? String($0.prefix(300)) + "…" : $0 }
         entries.append(Entry(phase: phase, elapsedMs: ms, detail: trimmed))
         if entries.count > capacity {

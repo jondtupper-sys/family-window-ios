@@ -28,10 +28,15 @@ enum AppConfig {
     /// `setBaseURLOverride`, which persists the choice in the shared App Group
     /// container so the Share Extension picks up the same override the container
     /// app set.
+    /// Release (TestFlight/App Store) always uses production: the override is a Debug/Simulator
+    /// testing aid only, and a stale one left in the App Group by an earlier debug install must
+    /// never point a shipped build somewhere else.
     static var baseURL: URL {
+        #if DEBUG
         if let raw = sharedDefaults?.string(forKey: overrideDefaultsKey), let url = URL(string: raw) {
             return url
         }
+        #endif
         return productionBaseURL
     }
 

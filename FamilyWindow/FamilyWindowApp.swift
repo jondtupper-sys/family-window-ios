@@ -26,9 +26,13 @@ struct FamilyWindowApp: App {
         // prefix stripped, which is how this reaches ProcessInfo here. Persists the override into
         // the shared App Group container (AppConfig.swift) so the Share Extension picks up the
         // same local API — never touches the committed production default otherwise.
+        #if DEBUG
         if let override = ProcessInfo.processInfo.environment["FW_API_BASE_URL"], let url = URL(string: override) {
             AppConfig.setBaseURLOverride(url)
         }
+        #else
+        AppConfig.setBaseURLOverride(nil) // Release: clear anything a debug install left behind
+        #endif
         #if DEBUG
         // QA-only (Debug builds, simulator): `SIMCTL_CHILD_FW_DEBUG_PICKED_BYTES=<n>` registers a
         // generated n-byte file as fwnative://picked/debug-picked, so a test page can prove the

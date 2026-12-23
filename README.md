@@ -997,6 +997,26 @@ session. Server side, migration and threat model: `../family-window` (`routes/de
   `device_key_invalid` detection, the gate (including the sign-out bug), and when to mint. The
   real Face ID prompt and the biometry-gated Keychain read can't run headlessly.
 
+## TestFlight readiness (2026-12-23)
+
+Jon's checklist: **`docs/testflight.md`** (no invites until he says go). What the code side did:
+- **Version/build:** `MARKETING_VERSION` 1.0; `CURRENT_PROJECT_VERSION` set by
+  `scripts/bump-build.sh` (UTC `YYYYMMDD.HHMM`) before each upload, now actually reaching both
+  Info.plists (XcodeGen had been writing a literal `1`).
+- **Privacy manifests:** `FamilyWindow/PrivacyInfo.xcprivacy` and
+  `FamilyWindowShare/PrivacyInfo.xcprivacy` — UserDefaults (CA92.1 own, 1C8F.1 App Group), file
+  timestamp APIs (C617.1, `attributesOfItem` on files in our own container); collected data types
+  as sent to the family's own server, all app functionality, no tracking.
+- **Release-only behaviour:** `AppConfig`'s base-URL override and `webView.isInspectable` are
+  Debug-only; a Release launch clears any stale override.
+- **APNs environment:** `ApsEnvironment` reads `aps-environment` from `embedded.mobileprovision`
+  (absent on TestFlight/App Store → production; Simulator → sandbox; `#if DEBUG` only if the
+  profile can't be read) and sends it with the token. The server (family-window
+  `apps/api/src/push/apns.ts`, migration 0023) sends to the matching APNs host.
+- **Diagnostics upload:** every mark goes through `DiagnosticsRedaction` (tokens in URLs, cookies,
+  bearer headers, JSON secret fields, 32+ hex runs).
+- Privacy-policy text for the public page: `docs/privacy-policy-draft.md` (not yet published).
+
 ## Risks / known limits
 
 - **Share Extension memory ceiling.** iOS gives app extensions a much

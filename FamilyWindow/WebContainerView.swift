@@ -162,9 +162,13 @@ struct WebContainerView: UIViewRepresentable {
             // added a second, native bottom inset under it — the empty band in that screenshot.
             webView.scrollView.contentInsetAdjustmentBehavior = .never
             // Lets Safari's Web Inspector attach to this exact WKWebView (Develop menu).
+            // Debug builds only: a TestFlight/App Store install must not let a connected Mac's
+            // Safari attach to the family's signed-in page.
+            #if DEBUG
             if #available(iOS 16.4, *) {
                 webView.isInspectable = true
             }
+            #endif
 
             let refreshControl = UIRefreshControl()
             refreshControl.addTarget(self, action: #selector(handleRefresh(_:)), for: .valueChanged)
