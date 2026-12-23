@@ -13,9 +13,10 @@ enum APIError: Error {
     case invalidResponse
 }
 
-/// Talks to the two bearer-token-scoped endpoints the Share Extension uses
+/// Talks to the bearer-token-scoped endpoints the Share Extension uses
 /// (`apps/api/src/routes/appUpload.ts`): `POST /api/v1/content` and
-/// `GET /api/v1/content/known-people`. No cookies, no CSRF — a plain
+/// `GET /api/v1/content/known-people`, plus the chunked-upload routes for big files
+/// (`apps/api/src/routes/uploads.ts`). No cookies, no CSRF — a plain
 /// `Authorization: Bearer <token>` header, exactly what that route expects.
 enum APIClient {
     static func fetchKnownPeople(token: String) async throws -> [Person] {
@@ -41,6 +42,11 @@ enum APIClient {
         meta: UploadMeta,
         progress: ((Double) -> Void)? = nil
     ) async throws -> Data {
+        // Big files (long videos) go chunked: Cloudflare refuses any request over 100 MB.
+        let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? Int ?? 0
+        if size > ChunkedUpload.thresholdBytes {
+            return try await uploadContentChunked(token: token, fileURL: fileURL, size: size, filename: filename, mimeType: mimeType, meta: meta, progress: progress)
+        }
         let boundary = "FamilyWindowBoundary-\(UUID().uuidString)"
         let metaJSON = try JSONEncoder().encode(meta)
 
@@ -87,6 +93,103 @@ enum APIClient {
         let (data, response) = try await URLSession.shared.upload(for: request, fromFile: bodyFileURL)
         try throwIfNotOK(response, data: data)
         return data
+    }
+
+    /// The chunked path (server: `apps/api/src/routes/uploads.ts`): start a session, PUT each
+    /// chunk, then "complete". Reads one chunk at a time from the file URL — never the whole video
+    /// — so the extension's extra memory is one chunk (8 MiB). A failed chunk is retried with
+    /// backoff; if "complete" reports chunks missing, just those are sent again, once.
+    static func uploadContentChunked(
+        token: String,
+        fileURL: URL,
+        size: Int,
+        filename: String,
+        mimeType: String,
+        meta: UploadMeta,
+        progress: ((Double) -> Void)? = nil
+    ) async throws -> Data {
+        struct Start: Encodable {
+            let filename: String
+            let size: Int
+            let mime: String
+            let chunkBytes: Int
+            let meta: UploadMeta
+        }
+        let startBody = try JSONEncoder().encode(Start(filename: filename, size: size, mime: mimeType, chunkBytes: ChunkedUpload.chunkBytes, meta: meta))
+        let session: UploadSessionView = try JSONDecoder().decode(
+            UploadSessionView.self,
+            from: try await withRetries { try await send(token: token, method: "POST", path: "/api/v1/content/uploads", json: startBody) }
+        )
+
+        let reader = try FileHandle(forReadingFrom: fileURL)
+        defer { try? reader.close() }
+        var done = 0
+        func sendChunks(received: [Int]) async throws {
+            for chunk in ChunkedUpload.plan(size: size, chunkBytes: session.chunkBytes, received: Set(received)) {
+                try reader.seek(toOffset: UInt64(chunk.offset))
+                guard let bytes = try reader.read(upToCount: chunk.length), bytes.count == chunk.length else {
+                    throw APIError.invalidResponse
+                }
+                _ = try await withRetries {
+                    try await send(token: token, method: "PUT", path: "/api/v1/content/uploads/\(session.uploadId)/chunks/\(chunk.index)", body: bytes, contentType: "application/octet-stream")
+                }
+                done += chunk.length
+                progress?(Double(done) / Double(max(size, 1)))
+            }
+        }
+
+        try await sendChunks(received: session.received)
+        let completePath = "/api/v1/content/uploads/\(session.uploadId)/complete"
+        do {
+            return try await withRetries { try await send(token: token, method: "POST", path: completePath, json: Data("{}".utf8)) }
+        } catch APIError.http(status: 409, body: let body) where body.contains("upload_incomplete") {
+            let status = try JSONDecoder().decode(
+                UploadSessionView.self,
+                from: try await withRetries { try await send(token: token, method: "GET", path: "/api/v1/content/uploads/\(session.uploadId)") }
+            )
+            try await sendChunks(received: status.received)
+            return try await withRetries { try await send(token: token, method: "POST", path: completePath, json: Data("{}".utf8)) }
+        }
+    }
+
+    /// One bearer request; a non-2xx is thrown as `APIError.http`, a transport failure as status 0.
+    private static func send(token: String, method: String, path: String, json: Data? = nil, body: Data? = nil, contentType: String? = nil) async throws -> Data {
+        var request = URLRequest(url: AppConfig.baseURL.appendingPathComponent(path))
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let json {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = json
+        }
+        if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        let data: Data
+        let response: URLResponse
+        do {
+            if let body {
+                (data, response) = try await URLSession.shared.upload(for: request, from: body)
+            } else {
+                (data, response) = try await URLSession.shared.data(for: request)
+            }
+        } catch {
+            throw APIError.http(status: 0, body: String(describing: error))
+        }
+        try throwIfNotOK(response, data: data)
+        return data
+    }
+
+    private static func withRetries(_ operation: () async throws -> Data) async throws -> Data {
+        var attempt = 1
+        while true {
+            do {
+                return try await operation()
+            } catch APIError.http(let status, let body) {
+                guard attempt < ChunkedUpload.maxAttempts, ChunkedUpload.isRetryable(status: status) else {
+                    throw APIError.http(status: status, body: body)
+                }
+                try await Task.sleep(nanoseconds: UInt64(ChunkedUpload.retryDelaySeconds(attempt: attempt) * 1_000_000_000))
+                attempt += 1
+            }
+        }
     }
 
     /// QA-only — used by the ShareSheetPreview target (never the real container app, which signs
