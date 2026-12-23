@@ -18,7 +18,7 @@ settings:
     # and the Share Extension (Apple rejects an upload whose extension's build differs). See
     # docs/testflight.md.
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "20261223.1138"
+    CURRENT_PROJECT_VERSION: "20261223.1151"
     DEVELOPMENT_TEAM: 6R76F5N4M8
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 
